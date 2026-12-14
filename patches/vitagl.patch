@@ -1,0 +1,3241 @@
+diff --git a/source/buffers.c b/source/buffers.c
+index a708dbc..44070ba 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -326,6 +326,45 @@ void glDeleteVertexArrays(GLsizei n, const GLuint *gl_arrays) {
+ 	}
+ }
+ 
++// Warband port: oom_short bookkeeping (mem_utils.h). Every place that gives a buffer storage
++// other than the stand-in clears it; the OOM path sets it when the request is larger than the stand-in.
++static void oom_short_set(vbo *gpu_buf, int32_t size) {
++	if (gpu_buf->oom_short)
++		return;
++	gpu_buf->oom_short = GL_TRUE;
++	vgl_oom_short_live++;
++	vgl_oom_short_total++;
++	if (vgl_oom_short_cb)
++		vgl_oom_short_cb(gpu_buf, (uint32_t)size, 1);
++}
++// why (for the port's log): 0 real storage, 2 deleted, 3 back on the stand-in at a size it covers
++static inline __attribute__((always_inline)) void oom_short_clear(vbo *gpu_buf, int why) {
++	if (!gpu_buf->oom_short)
++		return;
++	gpu_buf->oom_short = GL_FALSE;
++	if (vgl_oom_short_live)
++		vgl_oom_short_live--;
++	if (vgl_oom_short_cb)
++		vgl_oom_short_cb(gpu_buf, (uint32_t)gpu_buf->size, why);
++}
++
++// Warband port: live buffer storage by kind (mem_utils.h vgl_acct_vb). Counted when a buffer gets
++// storage of its own (not the stand-in, not the scratch pool), uncounted when that storage is released.
++_Static_assert(sizeof(vbo) == 20, "vbo size (the port reads ptr, size, last_frame)");
++static inline __attribute__((always_inline)) void vbo_acct_add(vbo *gpu_buf, int32_t size, int for_gpu) {
++	vglMemType t = vgl_mem_get_type_by_addr(gpu_buf->ptr);
++	int k = (for_gpu ? 0 : 1) + ((unsigned)t >= VGL_MEM_EXTERNAL ? 2 : 0);
++	vgl_acct_vb[k] += size;
++	vgl_acct_vb_n[for_gpu ? 0 : 1]++;
++	gpu_buf->acct = (uint8_t)(k + 1);
++}
++static inline __attribute__((always_inline)) void vbo_acct_sub(vbo *gpu_buf) {
++	if (gpu_buf->acct) {
++		vgl_acct_vb[gpu_buf->acct - 1] -= gpu_buf->size;
++		gpu_buf->acct = 0;
++	}
++}
++
+ inline __attribute__((always_inline)) void glGenBuffers(GLsizei n, GLuint *res) {
+ 	THREAD_SAFE()
+ 
+@@ -345,6 +384,8 @@ inline __attribute__((always_inline)) void glGenBuffers(GLsizei n, GLuint *res)
+ 		gpu_buf->size = 0;
+ 		gpu_buf->last_frame = OBJ_NOT_USED;
+ 		gpu_buf->mapped = GL_FALSE;
++		gpu_buf->oom_short = GL_FALSE;
++		gpu_buf->acct = 0; // Warband port
+ 		res[i] = (GLuint)gpu_buf;
+ 	}
+ }
+@@ -387,6 +428,7 @@ void glDeleteBuffers(GLsizei n, const GLuint *gl_buffers) {
+ #else
+ 			if (gpu_buf->ptr) {
+ #endif
++				vbo_acct_sub(gpu_buf); // Warband port
+ 				if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
+ 					mark_as_dirty(gpu_buf->ptr);
+ 				} else {
+@@ -404,15 +446,32 @@ void glDeleteBuffers(GLsizei n, const GLuint *gl_buffers) {
+ 				// Setting back to NULL just to prevent double free crashes
+ 				gpu_buf->ptr = NULL;
+ 			}
++			oom_short_clear(gpu_buf, 2); // Warband port
+ 			vgl_free(gpu_buf);
+ 		}
+ 	}
+ }
+ 
++// Warband port: buffer storage; when vitaGL's pools have no room, the port may lend some
++// (vgl_ext_alloc_cb, GPU-mapped uncached memory; vgl_free hands it back).
++// Test builds: vgl_buf_squeeze_cb may refuse the request before vitaGL's pools are tried.
++static void *vgl_buf_alloc(vbo *gpu_buf, size_t size) {
++	int for_gpu = gpu_buf->alloc_func == gpu_alloc_mapped_for_gpu;
++	void *p = vgl_buf_squeeze_cb && vgl_buf_squeeze_cb(size, for_gpu) ? NULL : gpu_buf->alloc_func(size);
++	if (!p && vgl_ext_alloc_cb)
++		p = vgl_ext_alloc_cb(size, for_gpu);
++	return p;
++}
++
+ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLenum usage) {
+ 	THREAD_SAFE()
+ 
+ 	vbo *gpu_buf = (vbo *)buffer;
++	if (!vgl_oom_dummy) { // Warband port: allocated while memory is still there, see below
++		vgl_oom_dummy = gpu_alloc_mapped_for_gpu(VGL_OOM_DUMMY_SIZE);
++		if (vgl_oom_dummy)
++			vgl_memset(vgl_oom_dummy, 0, VGL_OOM_DUMMY_SIZE);
++	}
+ 	
+ #ifndef SKIP_ERROR_HANDLING
+ 	if (size < 0) {
+@@ -458,6 +517,7 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ #else
+ 	if (gpu_buf->ptr) {
+ #endif
++		vbo_acct_sub(gpu_buf); // Warband port
+ 		if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
+ 			mark_as_dirty(gpu_buf->ptr);
+ 		} else {
+@@ -471,16 +531,41 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ 		gpu_buf->ptr = vgl_reserve_data_pool(size);
+ 	} else
+ #endif
+-		gpu_buf->ptr = gpu_buf->alloc_func(size);	
++	{
++		vgl_in_bufferdata = 1; // Warband port: the port's lend knows the request comes from here
++		gpu_buf->ptr = vgl_buf_alloc(gpu_buf, size);
++		vgl_in_bufferdata = 0;
++	}
+ 
+-#ifndef SKIP_ERROR_HANDLING
+ 	if (!gpu_buf->ptr) {
+-		SET_GL_ERROR(GL_OUT_OF_MEMORY)
++		// Warband port: out of GPU memory. A NULL stream faults the GPU at the next draw
++		// (kernel panic in v15), so the buffer points at a zeroed block instead: zero indices /
++		// zero positions draw degenerate triangles. vgl_free ignores the block.
++		vgl_oom_events++;
++		vgl_standin_binds[0]++; // Warband port: the port retries these (static meshes are never re-sent)
++		if (gpu_buf->alloc_func == gpu_alloc_mapped_for_gpu)
++			vgl_standin_binds[1]++;
++		gpu_buf->ptr = vgl_oom_dummy;
++		// larger than the stand-in: a draw would read past it, so draws using it are skipped
++		if (size > VGL_OOM_DUMMY_SIZE) {
++			gpu_buf->size = size;
++			oom_short_set(gpu_buf, size);
++		} else {
++			oom_short_clear(gpu_buf, 3);
++			gpu_buf->size = size;
++		}
++		gpu_buf->last_frame = OBJ_NOT_USED;
++		vgl_error = GL_OUT_OF_MEMORY;
++		return;
+ 	}
+-#endif
+ 
++	oom_short_clear(gpu_buf, 0); // real storage now
+ 	gpu_buf->size = size;
+ 	gpu_buf->last_frame = OBJ_NOT_USED;
++#if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
++	if (!gpu_buf->scratch)
++#endif
++		vbo_acct_add(gpu_buf, size, gpu_buf->alloc_func == gpu_alloc_mapped_for_gpu); // Warband port
+ 
+ 	if (data) {
+ 		vgl_fast_memcpy(gpu_buf->ptr, data, size);
+@@ -524,21 +609,39 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 	}
+ #endif
+ 
++	if (vgl_oom_dummy && gpu_buf->ptr == vgl_oom_dummy) { // Warband port: never write into the shared stand-in
++		uint8_t *real = vgl_buf_alloc(gpu_buf, gpu_buf->size);
++		if (!real) {
++			vgl_oom_events++;
++			SET_GL_ERROR(GL_OUT_OF_MEMORY)
++		}
++		vgl_memset(real, 0, gpu_buf->size);
++		gpu_buf->ptr = real;
++		oom_short_clear(gpu_buf, 0);
++		vbo_acct_add(gpu_buf, gpu_buf->size, gpu_buf->alloc_func == gpu_alloc_mapped_for_gpu); // Warband port
++		gpu_buf->last_frame = OBJ_NOT_USED;
++	}
++
+ #ifndef BUFFERS_SPEEDHACK
+ 	// Allocating a new buffer
+ 	if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+-		uint8_t *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(gpu_buf->size) : gpu_buf->alloc_func(gpu_buf->size);
++		uint8_t *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(gpu_buf->size) : vgl_buf_alloc(gpu_buf, gpu_buf->size);
+ #else
+-		uint8_t *ptr = gpu_buf->alloc_func(gpu_buf->size);
++		uint8_t *ptr = vgl_buf_alloc(gpu_buf, gpu_buf->size);
+ #endif
+ 
+-#ifdef LOG_ERRORS
+ 		if (!ptr) {
++			// Warband port: every build (the release one has no LOG_ERRORS and copied into NULL).
++			// The old block stays (the GPU may still read it); this update is dropped.
++			vgl_oom_events++;
++			vgl_oom_subdata_drops++;
++#ifdef LOG_ERRORS
+ 			vgl_log("%s:%d glBufferSubData failed to alloc a buffer of %ld bytes. Buffer content won't be updated.\n", __FILE__, __LINE__, gpu_buf->size);
++#endif
++			vgl_error = GL_OUT_OF_MEMORY;
+ 			return;
+ 		}
+-#endif
+ 
+ 		// Copying up previous data combined to modified data
+ 		if (offset > 0) {
+@@ -603,20 +706,40 @@ inline void *glMapNamedBuffer(GLuint buffer, GLenum access) {
+ 	}
+ #endif
+ 
++	if (vgl_oom_dummy && gpu_buf->ptr == vgl_oom_dummy) { // Warband port: never write into the shared stand-in
++		uint8_t *real = vgl_buf_alloc(gpu_buf, gpu_buf->size);
++		if (!real) {
++			vgl_oom_events++;
++			SET_GL_ERROR_WITH_RET(GL_OUT_OF_MEMORY, NULL)
++		}
++		vgl_memset(real, 0, gpu_buf->size);
++		gpu_buf->ptr = real;
++		oom_short_clear(gpu_buf, 0);
++		vbo_acct_add(gpu_buf, gpu_buf->size, gpu_buf->alloc_func == gpu_alloc_mapped_for_gpu); // Warband port
++		gpu_buf->last_frame = OBJ_NOT_USED;
++	}
++
+ #ifndef BUFFERS_SPEEDHACK
+ 	// Allocating a new buffer if the GPU may still be reading the old one and the mapped content can be discarded
+ 	if ((access & (GL_MAP_INVALIDATE_BUFFER_BIT)) && gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+-		uint8_t *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(gpu_buf->size) : gpu_buf->alloc_func(gpu_buf->size);
++		uint8_t *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(gpu_buf->size) : vgl_buf_alloc(gpu_buf, gpu_buf->size);
+ #else
+-		uint8_t *ptr = gpu_buf->alloc_func(gpu_buf->size);
++		uint8_t *ptr = vgl_buf_alloc(gpu_buf, gpu_buf->size);
+ #endif
++		if (ptr) {
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+-		if (!gpu_buf->scratch)
++			if (!gpu_buf->scratch)
+ #endif
+-			mark_as_dirty(gpu_buf->ptr);
+-		gpu_buf->ptr = ptr;
+-		gpu_buf->last_frame = OBJ_NOT_USED;
++				mark_as_dirty(gpu_buf->ptr);
++			gpu_buf->ptr = ptr;
++			gpu_buf->last_frame = OBJ_NOT_USED;
++		} else {
++			// Warband port: no new block: the current one is mapped in place (as with
++			// BUFFERS_SPEEDHACK). It was set to NULL (the engine wrote through it, the GPU read it).
++			vgl_oom_events++;
++			vgl_oom_map_inplace++;
++		}
+ 	}
+ #endif
+ 
+@@ -654,24 +777,43 @@ inline void *glMapNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr le
+ 	}
+ #endif
+ 
++	if (vgl_oom_dummy && gpu_buf->ptr == vgl_oom_dummy) { // Warband port: never write into the shared stand-in
++		uint8_t *real = vgl_buf_alloc(gpu_buf, gpu_buf->size);
++		if (!real) {
++			vgl_oom_events++;
++			SET_GL_ERROR_WITH_RET(GL_OUT_OF_MEMORY, NULL)
++		}
++		vgl_memset(real, 0, gpu_buf->size);
++		gpu_buf->ptr = real;
++		oom_short_clear(gpu_buf, 0);
++		vbo_acct_add(gpu_buf, gpu_buf->size, gpu_buf->alloc_func == gpu_alloc_mapped_for_gpu); // Warband port
++		gpu_buf->last_frame = OBJ_NOT_USED;
++	}
++
+ #ifndef BUFFERS_SPEEDHACK
+ 	// Allocating a new buffer if the GPU may still be reading the old one and the mapped content can be discarded
+ 	if ((access & (GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_INVALIDATE_RANGE_BIT)) && gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+-		uint8_t *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(gpu_buf->size) : gpu_buf->alloc_func(gpu_buf->size);
++		uint8_t *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(gpu_buf->size) : vgl_buf_alloc(gpu_buf, gpu_buf->size);
+ #else
+-		uint8_t *ptr = gpu_buf->alloc_func(gpu_buf->size);
++		uint8_t *ptr = vgl_buf_alloc(gpu_buf, gpu_buf->size);
+ #endif
+-		// Only the mapped range is discarded with GL_MAP_INVALIDATE_RANGE_BIT
+-		if (!(access & GL_MAP_INVALIDATE_BUFFER_BIT)) {
+-			vgl_memcpy(ptr, gpu_buf->ptr, gpu_buf->size);
+-		}
++		if (ptr) {
++			// Only the mapped range is discarded with GL_MAP_INVALIDATE_RANGE_BIT
++			if (!(access & GL_MAP_INVALIDATE_BUFFER_BIT)) {
++				vgl_memcpy(ptr, gpu_buf->ptr, gpu_buf->size);
++			}
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+-		if (!gpu_buf->scratch)
++			if (!gpu_buf->scratch)
+ #endif
+-			mark_as_dirty(gpu_buf->ptr);
+-		gpu_buf->ptr = ptr;
+-		gpu_buf->last_frame = OBJ_NOT_USED;
++				mark_as_dirty(gpu_buf->ptr);
++			gpu_buf->ptr = ptr;
++			gpu_buf->last_frame = OBJ_NOT_USED;
++		} else {
++			// Warband port: no new block: map the current one in place (was a copy into NULL)
++			vgl_oom_events++;
++			vgl_oom_map_inplace++;
++		}
+ 	}
+ #endif
+ 
+@@ -1083,6 +1225,8 @@ void vglBufferData(GLenum target, const GLvoid *data) {
+ 	}
+ #endif
+ 
++	oom_short_clear(gpu_buf, 0); // Warband port
++	vbo_acct_sub(gpu_buf); // Warband port: the application's memory is not counted
+ 	gpu_buf->ptr = (GLvoid *)data;
+ }
+ 
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 82fa015..9f83e81 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -244,6 +244,7 @@ char vgl_file_cache_path[256];
+ 		p->blend_info.raw = blend_info.raw; \
+ 		p->msaa_mode = VGL_ACTIVE_MSAA_MODE; \
+ 		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
++		vgl_stat_frag_rebuilds++; \
+ 	} \
+ 	sceGxmSetFragmentProgram(gxm_context, p->fprog);
+ #else
+@@ -252,6 +253,7 @@ char vgl_file_cache_path[256];
+ 		p->is_fbo_float = is_fbo_float; \
+ 		p->blend_info.raw = blend_info.raw; \
+ 		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
++		vgl_stat_frag_rebuilds++; \
+ 	} \
+ 	sceGxmSetFragmentProgram(gxm_context, p->fprog);
+ #endif
+@@ -291,6 +293,7 @@ static uint32_t ubo_offset[UBOS_NUM];
+ static uint8_t tex2d_override = 0;
+ GLboolean dirty_shader_frag_unifs = GL_TRUE;
+ GLboolean dirty_shader_vert_unifs = GL_TRUE;
++uint32_t vgl_stat_frag_rebuilds = 0; // Fragment program re-patches on a blend/format change (warband: [glt] line)
+ 
+ typedef struct {
+ 	GLuint idx;
+@@ -326,6 +329,9 @@ typedef enum {
+ 
+ // Uniform struct
+ typedef struct {
++#ifdef LOG_ERRORS
++	uint32_t tag; // UNIFORM_TAG_LIVE while the owning program is linked (first field: an overrun from below hits it first)
++#endif
+ 	const SceGxmProgramParameter *ptr;
+ #ifdef HAVE_GLSL_TEXTURE_SIZE
+ 	glsl_samplers_info *sampler;
+@@ -336,6 +342,37 @@ typedef struct {
+ 	uint8_t sampler_index;
+ } uniform;
+ 
++#ifdef LOG_ERRORS
++/*
++ * Diagnostics for glUniform* on a location that is not a live uniform of a linked
++ * program (location kept after glDeleteProgram, or the uniform array overwritten).
++ * Such a call is logged and skipped instead of writing through garbage pointers.
++ * Logs are rate limited: the first 8 of each kind, then every 256th.
++ */
++#define UNIFORM_TAG_LIVE 0x46494E55 // 'UNIF'
++#define UNIFORM_TAG_DEAD 0x44414544 // 'DEAD'
++#define UNIFORM_SET_LIVE(u) (u)->tag = UNIFORM_TAG_LIVE
++static uint32_t uniform_bad_loc_cnt = 0, uniform_bad_type_cnt = 0, uniform_bad_count_cnt = 0, uniform_bad_sampler_cnt = 0;
++#define UNIFORM_LOG_DUE(n) ((n) <= 8 || ((n) & 255) == 0)
++static GLboolean uniform_check_loc(const uniform *u, GLint location, const char *func) {
++	if (u->tag == UNIFORM_TAG_LIVE) {
++		return GL_TRUE;
++	}
++	uniform_bad_loc_cnt++;
++	if (UNIFORM_LOG_DUE(uniform_bad_loc_cnt)) {
++		vgl_log("%s:%d %s: %s on bad location 0x%08X (tag=0x%08X ptr=%p type=%d, %s), skipped (%u so far).\n", __FILE__, __LINE__, __func__, func,
++			(unsigned)location, (unsigned)u->tag, u->ptr, (int)u->type, u->tag == UNIFORM_TAG_DEAD ? "program deleted" : "stale or overwritten", uniform_bad_loc_cnt);
++	}
++	return GL_FALSE;
++}
++#define UNIFORM_CHECK_LOC() \
++	if (!uniform_check_loc(u, location, __func__)) \
++		return;
++#else
++#define UNIFORM_SET_LIVE(u)
++#define UNIFORM_CHECK_LOC()
++#endif
++
+ #ifdef HAVE_GLSL_TEXTURE_SIZE
+ static inline __attribute__((always_inline)) void update_texture_size_uniform(uniform *u, texture *tex) {
+ 	if (u->sampler) {
+@@ -809,12 +846,848 @@ void unserialize_shader(void *in, size_t sz, shader *s, GLboolean load_bindings)
+ }
+ 
+ #ifdef HAVE_SHADER_CACHE
+-#define vgl_compile_shader(shd, sv) compile_shader(shd, sv, fname, fname_len)
+-static inline __attribute__((always_inline)) void compile_shader(shader *s, GLboolean save_bindings, char *cache_fname, int fname_len) {
+-#else
+-#define vgl_compile_shader(shd, sv) compile_shader(shd, sv)
+-static inline __attribute__((always_inline)) void compile_shader(shader *s, GLboolean save_bindings) {
++/*
++ * Per-program GXP cache (VGL_MODE_POSTPONED only).
++ * In that mode a GXP depends on its partner shader (varying slots), so one file
++ * holds a whole vertex+fragment pair, keyed by the hashes of both raw sources.
++ * Every read is validated; any failure removes the file and compiles normally.
++ * Writes go to <name>.tmp, which is renamed only once complete.
++ */
++#define PAIR_CACHE_REV 1 // Bump when the translator, compiler setup or blob layout changes
++#define PAIR_CACHE_FMT 1
++#define PAIR_CACHE_FILE_MAGIC 0x43504756 // 'VGPC'
++#define PAIR_CACHE_MAX_FILE (2 * 1024 * 1024)
++#define PAIR_CACHE_MIN_GXP 128 // Real GXPs are larger; keeps header reads inside the buffer
++#define PAIR_CACHE_MAX_MATS 256
++#define PAIR_CACHE_MAX_BLOCKS 64
++#define PAIR_CACHE_NULL_IDX 0xFFFFFFFF
++#define PAIR_CACHE_PARAM_SIZE 16 // sizeof(SceGxmProgramParameter)
++#ifndef PAIR_CACHE_KILL_FILE
++#define PAIR_CACHE_KILL_FILE "ux0:data/warband/noshadercache" // If present, the cache is not used at all
++#endif
++#ifndef VGL_CACHE_REV
++#define VGL_CACHE_REV "-" // Optional build id of the local vitaGL tree (e.g. -DVGL_CACHE_REV='"<hash>"')
++#endif
++#ifndef VGL_GIT_HASH
++#define VGL_GIT_HASH "-"
++#endif
++
++typedef struct {
++	uint32_t magic;
++	uint32_t fmt;
++	uint64_t tag; // Compiler/translator/vitaGL revision
++	uint64_t hv; // XXH3 of the raw vertex source
++	uint64_t hf; // XXH3 of the raw fragment source
++	uint32_t vsrc_len;
++	uint32_t fsrc_len;
++	uint32_t vlen; // Vertex blob size
++	uint32_t flen; // Fragment blob size
++	uint64_t payload_hash; // XXH3 of both blobs
++} pair_cache_hdr;
++
++// Validated view of one shader blob (points into the read buffer)
++typedef struct {
++	const uint8_t *semantics;
++#ifdef HAVE_GLSL_TEXTURE_SIZE
++	const uint8_t *sized_samplers;
++	uint8_t sized_samplers_num;
++#endif
++	const uint8_t *mats;
++	uint32_t mats_num;
++	const uint8_t *blks;
++	uint32_t blks_num;
++	const uint8_t *gxp;
++	uint32_t gxp_size;
++} pair_blob;
++
++// Resources built from a blob before they are handed to a shader
++typedef struct {
++	SceGxmProgram *prog;
++	matrix_uniform *mat;
++	block_uniform *unif_blk;
++	SceGxmShaderPatcherId id;
++	GLboolean registered;
++} pair_staged;
++
++static int8_t pair_cache_state = -1; // -1: not checked yet, 0: off, 1: on
++static uint64_t pair_cache_base_tag = 0;
++static char pair_cache_dir[256];
++static uint32_t pair_cache_hits = 0, pair_cache_misses = 0, pair_cache_writes = 0;
++
++static uint64_t pair_cache_file_size(const char *path) {
++	SceIoStat st;
++	if (sceIoGetstat(path, &st) < 0) {
++		return 0;
++	}
++	return (uint64_t)st.st_size;
++}
++
++static GLboolean pair_cache_enabled(void) {
++	if (pair_cache_state >= 0) {
++		return pair_cache_state ? GL_TRUE : GL_FALSE;
++	}
++	pair_cache_state = 0;
++	SceIoStat st;
++	if (sceIoGetstat(PAIR_CACHE_KILL_FILE, &st) >= 0) {
++		vgl_log("%s:%d %s: Shader pair cache disabled by %s.\n", __FILE__, __LINE__, __func__, PAIR_CACHE_KILL_FILE);
++		return GL_FALSE;
++	}
++	size_t len = strnlen(vgl_shader_cache_path, sizeof(vgl_shader_cache_path));
++	if (len == 0 || len > 180) { // Room for "/p/<32 hex>.vgp.tmp"
++		return GL_FALSE;
++	}
++	snprintf(pair_cache_dir, sizeof(pair_cache_dir), "%s/p", vgl_shader_cache_path);
++	sceIoMkdir(pair_cache_dir, 0777);
++
++	// Everything that changes the GXP for the same sources and does not change at runtime
++	uint32_t flags = 0;
++#ifdef HAVE_GLSL_TEXTURE_SIZE
++	flags |= 1 << 0;
++#endif
++#ifdef HAVE_GLSL_UBOS
++	flags |= 1 << 1;
++#endif
++#ifdef HAVE_FFP_SHADER_SUPPORT
++	flags |= 1 << 2;
++#endif
++#ifdef HAVE_FIXED_ATTRIBUTES
++	flags |= 1 << 3;
++#endif
++#ifdef SKIP_ERROR_HANDLING
++	flags |= 1 << 4;
++#endif
++	char info[256];
++	int n = snprintf(info, sizeof(info), "magic=%d rev=%d fmt=%d git=%s local=%s flags=%08X binds=%u blk=%u smp=%u shacccg=%llu/%llu",
++		SHADER_CACHE_MAGIC, PAIR_CACHE_REV, PAIR_CACHE_FMT, VGL_GIT_HASH, VGL_CACHE_REV, (unsigned)flags,
++		(unsigned)sizeof(binds_map), (unsigned)sizeof(block_uniform), (unsigned)sizeof(shader),
++		(unsigned long long)pair_cache_file_size("ur0:data/libshacccg.suprx"),
++		(unsigned long long)pair_cache_file_size("ur0:data/external/libshacccg.suprx"));
++	if (n < 0) {
++		return GL_FALSE;
++	}
++	if (n >= (int)sizeof(info)) {
++		n = sizeof(info) - 1;
++	}
++	uint64_t h = XXH3_64bits(info, n);
++	h = XXH3_64bits_withSeed(glsl_hdr, strlen(glsl_hdr), h);
++	h = XXH3_64bits_withSeed(glsl_precision_hdr, strlen(glsl_precision_hdr), h);
++#ifdef HAVE_FFP_SHADER_SUPPORT
++	h = XXH3_64bits_withSeed(glsl_ffp_hdr, strlen(glsl_ffp_hdr), h);
++#endif
++	pair_cache_base_tag = h;
++	pair_cache_state = 1;
++	return GL_TRUE;
++}
++
++// Tag for the current link: static part plus settings the app can change at runtime
++static uint64_t pair_cache_tag(void) {
++	int32_t v[6] = {(int32_t)compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint, glsl_precision_low, glsl_custom_bindings_num};
++	uint64_t h = XXH3_64bits_withSeed(v, sizeof(v), pair_cache_base_tag);
++	int num = glsl_custom_bindings_num;
++	if (num < 0) {
++		num = 0;
++	} else if (num > MAX_CUSTOM_BINDINGS) {
++		num = MAX_CUSTOM_BINDINGS;
++	}
++	for (int i = 0; i < num; i++) {
++		glsl_sema_bind *b = &glsl_custom_bindings[i];
++		int32_t bv[3] = {b->idx, b->ref_idx, (int32_t)b->type};
++		h = XXH3_64bits_withSeed(b->name, strnlen(b->name, sizeof(b->name)), h);
++		h = XXH3_64bits_withSeed(bv, sizeof(bv), h);
++	}
++	return h;
++}
++
++// Both shaders must be untouched GLSL sources, as a fresh glLinkProgram sees them
++static GLboolean pair_cache_eligible_pair(shader *vs, shader *fs) {
++	if (!vs || !fs || vs == fs) {
++		return GL_FALSE;
++	}
++	if (vs->type != GL_VERTEX_SHADER || fs->type != GL_FRAGMENT_SHADER || !vs->is_glsl || !fs->is_glsl) {
++		return GL_FALSE;
++	}
++	if (vs->prog || fs->prog || !vs->source || !fs->source || vs->mat || fs->mat || vs->unif_blk || fs->unif_blk) {
++		return GL_FALSE;
++	}
++	return pair_cache_enabled();
++}
++
++static inline __attribute__((always_inline)) GLboolean pair_cache_eligible(program *p) {
++	return pair_cache_eligible_pair(p->vshader, p->fshader);
++}
++
++// The key of a pair: hashes of the two raw sources as glShaderSource stored them (before translation)
++static void pair_cache_make_key(shader *vs, shader *fs, pair_cache_hdr *key, char *fname, size_t fname_len) {
++	vgl_memset(key, 0, sizeof(*key));
++	key->tag = pair_cache_tag();
++	key->hv = XXH3_64bits(vs->source, vs->size);
++	key->hf = XXH3_64bits(fs->source, fs->size);
++	key->vsrc_len = vs->size;
++	key->fsrc_len = fs->size;
++	snprintf(fname, fname_len, "%s/%016llX%016llX.vgp", pair_cache_dir, key->hv, key->hf);
++}
++
++static GLboolean pair_read_full(SceUID fd, void *dst, uint32_t len) {
++	uint8_t *d = (uint8_t *)dst;
++	while (len) {
++		int r = sceIoRead(fd, d, len);
++		if (r <= 0 || (uint32_t)r > len) {
++			return GL_FALSE;
++		}
++		d += r;
++		len -= r;
++	}
++	return GL_TRUE;
++}
++
++static GLboolean pair_write_full(SceUID fd, const void *src, uint32_t len) {
++	const uint8_t *s = (const uint8_t *)src;
++	while (len) {
++		int r = sceIoWrite(fd, s, len);
++		if (r <= 0 || (uint32_t)r > len) {
++			return GL_FALSE;
++		}
++		s += r;
++		len -= r;
++	}
++	return GL_TRUE;
++}
++
++/*
++ * Blob layout (native endianness, no alignment):
++ * u32 gxp_size, binds_map semantics, [u8 n, n * glsl_samplers_info],
++ * u32 mats_num, mats_num * u32 parameter index (PAIR_CACHE_NULL_IDX = NULL),
++ * u32 blks_num, blks_num * {u8 idx, u8 len, name, u8 len, block_name}, gxp.
++ * Returns the blob size (out == NULL only measures), or 0 if the shader can't be stored.
++ */
++static uint32_t pair_blob_write(shader *s, uint8_t *out) {
++	uint32_t pos = 0, v, gsz;
++#define PAIR_PUT(src, len) \
++	do { \
++		if (out && (len) != 0) \
++			vgl_fast_memcpy(out + pos, (src), (len)); \
++		pos += (len); \
++	} while (0)
++	if (!s->prog || s->size < PAIR_CACHE_MIN_GXP) {
++		if (!out)
++			vgl_log("%s:%d %s: pair blob: prog=%p size=%u too small\n", __FILE__, __LINE__, __func__, s->prog, s->size);
++		return 0;
++	}
++	// Never store what the loader would reject
++	{
++		int chk = sceGxmProgramCheck(s->prog);
++		gsz = sceGxmProgramGetSize(s->prog);
++		// shacccg rounds the output size up to 4; the header holds the real size
++		if (chk != 0 || gsz > s->size || s->size - gsz > 3 || gsz < PAIR_CACHE_MIN_GXP) {
++			if (!out)
++				vgl_log("%s:%d %s: pair blob: check=0x%X getsize=%u size=%u\n", __FILE__, __LINE__, __func__, chk, gsz, s->size);
++			return 0;
++		}
++	}
++	uint32_t cnt = sceGxmProgramGetParameterCount(s->prog);
++	uintptr_t base = (uintptr_t)vglProgramGetParameterBase(s->prog);
++	v = gsz;
++	PAIR_PUT(&v, sizeof(uint32_t));
++	PAIR_PUT(&s->semantics, sizeof(binds_map));
++#ifdef HAVE_GLSL_TEXTURE_SIZE
++	if (s->sized_samplers_num > SCE_GXM_MAX_TEXTURE_UNITS) {
++		return 0;
++	}
++	PAIR_PUT(&s->sized_samplers_num, sizeof(uint8_t));
++	PAIR_PUT(s->sized_samplers, sizeof(glsl_samplers_info) * s->sized_samplers_num);
++#endif
++	uint32_t n = 0;
++	for (matrix_uniform *m = s->mat; m; m = (matrix_uniform *)m->chain) {
++		n++;
++	}
++	if (n > PAIR_CACHE_MAX_MATS) {
++		if (!out)
++			vgl_log("%s:%d %s: pair blob: %u matrices\n", __FILE__, __LINE__, __func__, n);
++		return 0;
++	}
++	PAIR_PUT(&n, sizeof(uint32_t));
++	for (matrix_uniform *m = s->mat; m; m = (matrix_uniform *)m->chain) {
++		if (!m->ptr) {
++			v = PAIR_CACHE_NULL_IDX;
++		} else {
++			uintptr_t off = (uintptr_t)m->ptr - base;
++			if (off % PAIR_CACHE_PARAM_SIZE || off / PAIR_CACHE_PARAM_SIZE >= cnt) {
++				if (!out)
++					vgl_log("%s:%d %s: pair blob: matrix param off=%u cnt=%u\n", __FILE__, __LINE__, __func__, (unsigned)off, cnt);
++				return 0;
++			}
++			v = off / PAIR_CACHE_PARAM_SIZE;
++		}
++		PAIR_PUT(&v, sizeof(uint32_t));
++	}
++	n = 0;
++	for (block_uniform *b = s->unif_blk; b; b = (block_uniform *)b->chain) {
++		n++;
++	}
++	if (n > PAIR_CACHE_MAX_BLOCKS) {
++		return 0;
++	}
++	PAIR_PUT(&n, sizeof(uint32_t));
++	for (block_uniform *b = s->unif_blk; b; b = (block_uniform *)b->chain) {
++		size_t l1 = strnlen(b->name, sizeof(b->name));
++		size_t l2 = strnlen(b->block_name, sizeof(b->block_name));
++		if (l1 >= sizeof(b->name) || l2 >= sizeof(b->block_name)) {
++			return 0;
++		}
++		uint8_t hdr[2] = {b->idx, (uint8_t)l1};
++		uint8_t l2b = (uint8_t)l2;
++		PAIR_PUT(hdr, 2);
++		PAIR_PUT(b->name, l1);
++		PAIR_PUT(&l2b, 1);
++		PAIR_PUT(b->block_name, l2);
++	}
++	PAIR_PUT(s->prog, gsz);
++#undef PAIR_PUT
++	return pos;
++}
++
++static GLboolean pair_name_ok(const char *name, size_t cap) {
++	return memchr(name, 0, cap) ? GL_TRUE : GL_FALSE;
++}
++
++// Bounds-checked walk over one blob; nothing is allocated here
++static GLboolean pair_blob_parse(const uint8_t *buf, uint32_t len, pair_blob *b) {
++	uint32_t pos = 0;
++#define PAIR_NEED(n) \
++	if ((uint32_t)(n) > len - pos) \
++		return GL_FALSE;
++	vgl_memset(b, 0, sizeof(*b));
++	PAIR_NEED(sizeof(uint32_t))
++	vgl_fast_memcpy(&b->gxp_size, buf + pos, sizeof(uint32_t));
++	pos += sizeof(uint32_t);
++
++	PAIR_NEED(sizeof(binds_map))
++	binds_map bm;
++	vgl_fast_memcpy(&bm, buf + pos, sizeof(binds_map));
++	for (int i = 0; i < MAX_CG_TEXCOORD_ID; i++) {
++		if (!pair_name_ok(bm.texcoord_names[i], sizeof(bm.texcoord_names[i])) || bm.texcoord_used[i] > GL_TRUE) {
++			return GL_FALSE;
++		}
++	}
++	for (int i = 0; i < MAX_CG_COLOR_ID; i++) {
++		if (!pair_name_ok(bm.color_names[i], sizeof(bm.color_names[i])) || bm.color_used[i] > GL_TRUE) {
++			return GL_FALSE;
++		}
++	}
++	b->semantics = buf + pos;
++	pos += sizeof(binds_map);
++
++#ifdef HAVE_GLSL_TEXTURE_SIZE
++	PAIR_NEED(1)
++	b->sized_samplers_num = buf[pos++];
++	if (b->sized_samplers_num > SCE_GXM_MAX_TEXTURE_UNITS) {
++		return GL_FALSE;
++	}
++	PAIR_NEED(sizeof(glsl_samplers_info) * b->sized_samplers_num)
++	b->sized_samplers = buf + pos;
++	for (int i = 0; i < b->sized_samplers_num; i++) {
++		glsl_samplers_info info;
++		vgl_fast_memcpy(&info, buf + pos + i * sizeof(glsl_samplers_info), sizeof(glsl_samplers_info));
++		if (!pair_name_ok(info.name, sizeof(info.name))) {
++			return GL_FALSE;
++		}
++	}
++	pos += sizeof(glsl_samplers_info) * b->sized_samplers_num;
++#endif
++
++	PAIR_NEED(sizeof(uint32_t))
++	vgl_fast_memcpy(&b->mats_num, buf + pos, sizeof(uint32_t));
++	pos += sizeof(uint32_t);
++	if (b->mats_num > PAIR_CACHE_MAX_MATS) {
++		return GL_FALSE;
++	}
++	PAIR_NEED(b->mats_num * sizeof(uint32_t))
++	b->mats = buf + pos;
++	pos += b->mats_num * sizeof(uint32_t);
++
++	PAIR_NEED(sizeof(uint32_t))
++	vgl_fast_memcpy(&b->blks_num, buf + pos, sizeof(uint32_t));
++	pos += sizeof(uint32_t);
++	if (b->blks_num > PAIR_CACHE_MAX_BLOCKS) {
++		return GL_FALSE;
++	}
++	b->blks = buf + pos;
++	for (uint32_t i = 0; i < b->blks_num; i++) {
++		PAIR_NEED(2)
++		uint8_t l = buf[pos + 1];
++		pos += 2;
++		if (l >= sizeof(((block_uniform *)0)->name)) {
++			return GL_FALSE;
++		}
++		PAIR_NEED(l)
++		pos += l;
++		PAIR_NEED(1)
++		l = buf[pos++];
++		if (l >= sizeof(((block_uniform *)0)->block_name)) {
++			return GL_FALSE;
++		}
++		PAIR_NEED(l)
++		pos += l;
++	}
++#undef PAIR_NEED
++
++	if (b->gxp_size < PAIR_CACHE_MIN_GXP || b->gxp_size != len - pos) {
++		return GL_FALSE;
++	}
++	b->gxp = buf + pos;
++	return GL_TRUE;
++}
++
++static void pair_staged_release(pair_staged *st) {
++	if (st->registered) {
++		sceGxmShaderPatcherUnregisterProgram(gxm_shader_patcher, st->id);
++	}
++	while (st->mat) {
++		matrix_uniform *m = (matrix_uniform *)st->mat->chain;
++		vgl_free(st->mat);
++		st->mat = m;
++	}
++	while (st->unif_blk) {
++		block_uniform *b = (block_uniform *)st->unif_blk->chain;
++		vgl_free(st->unif_blk);
++		st->unif_blk = b;
++	}
++	if (st->prog) {
++		vgl_free(st->prog);
++	}
++	vgl_memset(st, 0, sizeof(*st));
++}
++
++// Copies and checks the GXP and rebuilds the uniform lists in compile order (not registered yet)
++static GLboolean pair_stage(pair_staged *st, const pair_blob *b, SceGxmProgramType type) {
++	vgl_memset(st, 0, sizeof(*st));
++	st->prog = (SceGxmProgram *)vglMalloc(b->gxp_size);
++	if (!st->prog) {
++		return GL_FALSE;
++	}
++	vgl_fast_memcpy(st->prog, b->gxp, b->gxp_size);
++	if (sceGxmProgramCheck(st->prog) != 0 || sceGxmProgramGetSize(st->prog) != b->gxp_size || sceGxmProgramGetType(st->prog) != type) {
++		return GL_FALSE;
++	}
++	// Parameter table (see vglProgramGetParameterBase) must lie inside the program
++	uint32_t rel;
++	vgl_fast_memcpy(&rel, (uint8_t *)st->prog + 10 * sizeof(uint32_t), sizeof(uint32_t));
++	uint64_t tbl = 10 * sizeof(uint32_t) + (uint64_t)rel;
++	uint32_t cnt = sceGxmProgramGetParameterCount(st->prog);
++	if (tbl > b->gxp_size || (uint64_t)cnt * PAIR_CACHE_PARAM_SIZE > b->gxp_size - tbl) {
++		return GL_FALSE;
++	}
++	uint32_t *base = vglProgramGetParameterBase(st->prog);
++
++	matrix_uniform *mlast = NULL;
++	for (uint32_t i = 0; i < b->mats_num; i++) {
++		uint32_t idx;
++		vgl_fast_memcpy(&idx, b->mats + i * sizeof(uint32_t), sizeof(uint32_t));
++		if (idx != PAIR_CACHE_NULL_IDX && idx >= cnt) {
++			return GL_FALSE;
++		}
++		matrix_uniform *m = (matrix_uniform *)vglMalloc(sizeof(matrix_uniform));
++		if (!m) {
++			return GL_FALSE;
++		}
++		m->ptr = idx == PAIR_CACHE_NULL_IDX ? NULL : (const SceGxmProgramParameter *)(base + idx * (PAIR_CACHE_PARAM_SIZE / sizeof(uint32_t)));
++		m->chain = NULL;
++		if (mlast) {
++			mlast->chain = m;
++		} else {
++			st->mat = m;
++		}
++		mlast = m;
++	}
++
++	const uint8_t *p = b->blks;
++	block_uniform *blast = NULL;
++	for (uint32_t i = 0; i < b->blks_num; i++) {
++		block_uniform *u = (block_uniform *)vglMalloc(sizeof(block_uniform));
++		if (!u) {
++			return GL_FALSE;
++		}
++		vgl_memset(u, 0, sizeof(block_uniform));
++		if (blast) {
++			blast->chain = u;
++		} else {
++			st->unif_blk = u;
++		}
++		blast = u;
++		u->idx = *p++;
++		uint8_t l = *p++;
++		vgl_fast_memcpy(u->name, p, l);
++		u->name[l] = 0;
++		p += l;
++		l = *p++;
++		vgl_fast_memcpy(u->block_name, p, l);
++		u->block_name[l] = 0;
++		p += l;
++	}
++	return GL_TRUE;
++}
++
++// Leaves the shader exactly as compile_shader after glsl_translator_set_process would
++static void pair_commit(shader *s, pair_staged *st, const pair_blob *b) {
++	s->prog = st->prog;
++	s->size = b->gxp_size;
++	s->id = st->id;
++	s->unif_buf_size = sceGxmProgramGetDefaultUniformBufferSize(s->prog);
++	s->mat = st->mat;
++	s->unif_blk = st->unif_blk;
++	vgl_fast_memcpy(&s->semantics, b->semantics, sizeof(binds_map));
++#ifdef HAVE_GLSL_TEXTURE_SIZE
++	s->sized_samplers_num = b->sized_samplers_num;
++	if (b->sized_samplers_num) {
++		vgl_fast_memcpy(s->sized_samplers, b->sized_samplers, sizeof(glsl_samplers_info) * b->sized_samplers_num);
++	}
++#endif
++	vgl_free(s->source);
++	s->source = NULL;
++	s->is_glsl = GL_FALSE;
++	vgl_memset(st, 0, sizeof(*st));
++}
++
++static inline __attribute__((always_inline)) void pair_cache_report(void) {
++	if (((pair_cache_hits + pair_cache_misses) & 31) == 0) {
++		vgl_log("%s:%d %s: Shader pair cache: %u hits, %u misses, %u written.\n", __FILE__, __LINE__, __func__, pair_cache_hits, pair_cache_misses, pair_cache_writes);
++	}
++}
++
++// Checks one cached record (header + payload in memory) against the wanted key,
++// then loads and registers both shaders. Returns NULL on success, else the reason.
++static const char *pair_cache_apply(program *p, const pair_cache_hdr *h, const uint8_t *buf, const pair_cache_hdr *want) {
++	pair_blob vb, fb;
++	pair_staged vst, fst;
++	vgl_memset(&vst, 0, sizeof(vst));
++	vgl_memset(&fst, 0, sizeof(fst));
++	const char *err = NULL;
++	if (h->magic != PAIR_CACHE_FILE_MAGIC || h->fmt != PAIR_CACHE_FMT || h->tag != want->tag) {
++		err = "header";
++	} else if (h->hv != want->hv || h->hf != want->hf || h->vsrc_len != want->vsrc_len || h->fsrc_len != want->fsrc_len) {
++		err = "key";
++	} else if (XXH3_64bits(buf, h->vlen + h->flen) != h->payload_hash) {
++		err = "payload hash";
++	} else if (!pair_blob_parse(buf, h->vlen, &vb) || !pair_blob_parse(buf + h->vlen, h->flen, &fb)) {
++		err = "parse";
++	} else if (!pair_stage(&vst, &vb, SCE_GXM_VERTEX_PROGRAM) || !pair_stage(&fst, &fb, SCE_GXM_FRAGMENT_PROGRAM)) {
++		err = "gxp";
++	} else if (sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, vst.prog, &vst.id)) {
++		err = "vertex register";
++	} else {
++		vst.registered = GL_TRUE;
++		if (sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, fst.prog, &fst.id)) {
++			err = "fragment register";
++		} else {
++			fst.registered = GL_TRUE;
++		}
++	}
++	if (err) {
++		pair_staged_release(&vst);
++		pair_staged_release(&fst);
++		return err;
++	}
++	pair_commit(p->vshader, &vst, &vb);
++	pair_commit(p->fshader, &fst, &fb);
++	return NULL;
++}
++
++/* Warband port: every pair in one file, <cache>/pairs.bin, read once at the first
++ * lookup (one .vgp per pair meant ~230 card lookups at boot). Records are
++ * pair_cache_hdr + payload, appended; a torn or foreign tail ends the parse.
++ * Pairs still found as single .vgp files are appended on their first hit. */
++#define PAIR_BUNDLE_MAX (16 * 1024 * 1024)
++#define PAIR_BUNDLE_SLOTS 1024
++static char pair_bundle_path[256];
++static uint8_t *pair_bundle;
++static uint32_t pair_bundle_n, pair_bundle_last_frame;
++static int8_t pair_bundle_state; // 0 not read, 1 read (maybe empty), 2 released
++static struct { uint64_t hv, hf; uint32_t off; } pair_bundle_idx[PAIR_BUNDLE_SLOTS];
++
++static inline __attribute__((always_inline)) void pair_bundle_set_path(void) {
++	snprintf(pair_bundle_path, sizeof(pair_bundle_path), "%s/pairs.bin", vgl_shader_cache_path);
++}
++
++// Whole bundle file in a malloc'd buffer (NULL if missing or unusable)
++static uint8_t *pair_bundle_load_file(uint32_t *out_size) {
++	SceUID fd = sceIoOpen(pair_bundle_path, SCE_O_RDONLY, 0);
++	if (fd < 0) {
++		return NULL;
++	}
++	SceOff size = sceIoLseek(fd, 0, SCE_SEEK_END);
++	if (size <= 0 || size > PAIR_BUNDLE_MAX || sceIoLseek(fd, 0, SCE_SEEK_SET) != 0) {
++		sceIoClose(fd);
++		return NULL;
++	}
++	// CPU-only: newlib heap, not vitaGL's pool
++	uint8_t *buf = (uint8_t *)malloc((uint32_t)size);
++	if (buf && !pair_read_full(fd, buf, (uint32_t)size)) {
++		free(buf);
++		buf = NULL;
++	}
++	sceIoClose(fd);
++	*out_size = (uint32_t)size;
++	return buf;
++}
++
++// Calls cb for each valid record; returns their count, *used gets the end of the last one
++static uint32_t pair_bundle_walk(const uint8_t *buf, uint32_t size, void (*cb)(const pair_cache_hdr *h, uint32_t off, void *arg), void *arg, uint32_t max, uint32_t *used) {
++	uint32_t off = 0, n = 0;
++	while (off + sizeof(pair_cache_hdr) <= size && n < max) {
++		pair_cache_hdr h;
++		vgl_fast_memcpy(&h, buf + off, sizeof(h));
++		uint64_t end = (uint64_t)off + sizeof(h) + h.vlen + h.flen;
++		if (h.magic != PAIR_CACHE_FILE_MAGIC || h.fmt != PAIR_CACHE_FMT || end > (uint64_t)size) {
++			break;
++		}
++		cb(&h, off, arg);
++		n++;
++		off = (uint32_t)end;
++	}
++	*used = off;
++	return n;
++}
++
++static void pair_bundle_index_cb(const pair_cache_hdr *h, uint32_t off, void *arg) {
++	pair_bundle_idx[pair_bundle_n].hv = h->hv;
++	pair_bundle_idx[pair_bundle_n].hf = h->hf;
++	pair_bundle_idx[pair_bundle_n].off = off;
++	pair_bundle_n++;
++}
++
++static void pair_bundle_read(void) {
++	pair_bundle_state = 1;
++	pair_bundle_set_path();
++	uint32_t size = 0, off = 0;
++	// Freed after boot, see vglPairCacheRelease
++	pair_bundle = pair_bundle_load_file(&size);
++	if (!pair_bundle) {
++		return;
++	}
++	pair_bundle_walk(pair_bundle, size, pair_bundle_index_cb, NULL, PAIR_BUNDLE_SLOTS, &off);
++	vgl_log("%s:%d %s: Shader pair bundle: %u records, %u of %u bytes used.\n", __FILE__, __LINE__, __func__, pair_bundle_n, off, (unsigned)size);
++}
++
++// Precompile (installer, beside the music conversion): records are gathered in RAM and appended
++// in a few large writes; per-pair opens, syncs and .vgp files cost seconds each on a busy card.
++static GLboolean precomp_active;
++static uint8_t *precomp_out;
++static uint32_t precomp_out_len, precomp_out_cap;
++static GLboolean precomp_write_failed; // records lost or a torn tail: vglPrecompileEnd reports it
++#define PRECOMP_OUT_FLUSH (128 * 1024)
++static void precomp_out_flush(void) {
++	if (!precomp_out_len || !pair_bundle_path[0]) {
++		precomp_out_len = 0;
++		return;
++	}
++	SceUID fd = sceIoOpen(pair_bundle_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
++	if (fd >= 0) {
++		if (pair_write_full(fd, precomp_out, precomp_out_len)) {
++			sceIoSyncByFd(fd, 0);
++		} else {
++			precomp_write_failed = GL_TRUE;
++		}
++		sceIoClose(fd);
++	} else {
++		precomp_write_failed = GL_TRUE;
++	}
++	precomp_out_len = 0;
++}
++
++static void pair_bundle_append(const pair_cache_hdr *h, const uint8_t *payload) {
++	if (!pair_bundle_path[0]) {
++		return;
++	}
++	if (precomp_active) {
++		uint32_t n = sizeof(*h) + h->vlen + h->flen;
++		if (precomp_out_len + n > precomp_out_cap) {
++			uint32_t cap = precomp_out_cap ? precomp_out_cap : PRECOMP_OUT_FLUSH + 16 * 1024;
++			while (cap < precomp_out_len + n)
++				cap *= 2;
++			uint8_t *b = (uint8_t *)realloc(precomp_out, cap);
++			if (b) {
++				precomp_out = b;
++				precomp_out_cap = cap;
++			}
++		}
++		if (precomp_out_len + n <= precomp_out_cap) {
++			vgl_fast_memcpy(precomp_out + precomp_out_len, h, sizeof(*h));
++			vgl_fast_memcpy(precomp_out + precomp_out_len + sizeof(*h), payload, h->vlen + h->flen);
++			precomp_out_len += n;
++			if (precomp_out_len >= PRECOMP_OUT_FLUSH) {
++				precomp_out_flush();
++			}
++			return;
++		}
++		precomp_out_flush(); // no RAM: write what is gathered, then this record directly
++	}
++	SceUID fd = sceIoOpen(pair_bundle_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
++	if (fd < 0) {
++		precomp_write_failed |= precomp_active;
++		return;
++	}
++	if (pair_write_full(fd, h, sizeof(*h)) && pair_write_full(fd, payload, h->vlen + h->flen)) {
++		sceIoSyncByFd(fd, 0);
++	} else {
++		precomp_write_failed |= precomp_active;
++	}
++	sceIoClose(fd);
++}
++
++// Frees the bundle once no pair was looked up for a while (called by the app every frame).
++void vglPairCacheRelease(void) {
++	if (pair_bundle_state != 1 || vgl_framecount - pair_bundle_last_frame < 300) {
++		return;
++	}
++	pair_bundle_state = 2;
++	if (pair_bundle) {
++		free(pair_bundle);
++		pair_bundle = NULL;
++		vgl_log("%s:%d %s: Shader pair bundle released.\n", __FILE__, __LINE__, __func__);
++	}
++	pair_bundle_n = 0;
++}
++
++// Returns GL_TRUE on a hit; both shaders are then loaded and registered
++static GLboolean pair_cache_load(program *p, const char *fname, const pair_cache_hdr *want) {
++	if (pair_bundle_state == 0) {
++		pair_bundle_read();
++	}
++	pair_bundle_last_frame = vgl_framecount;
++	for (uint32_t i = 0; i < pair_bundle_n; i++) {
++		if (pair_bundle_idx[i].hv != want->hv || pair_bundle_idx[i].hf != want->hf) {
++			continue;
++		}
++		pair_cache_hdr h;
++		vgl_fast_memcpy(&h, pair_bundle + pair_bundle_idx[i].off, sizeof(h));
++		if (h.tag != want->tag) {
++			continue; // same sources, other settings
++		}
++		if (!pair_cache_apply(p, &h, pair_bundle + pair_bundle_idx[i].off + sizeof(h), want)) {
++			return GL_TRUE;
++		}
++	}
++	SceUID fd = sceIoOpen(fname, SCE_O_RDONLY, 0);
++	if (fd < 0) {
++		return GL_FALSE;
++	}
++	const char *err = NULL;
++	uint8_t *buf = NULL;
++	pair_cache_hdr h;
++	// File size via seek, as the rest of vitaGL does
++	SceOff fsize = sceIoLseek(fd, 0, SCE_SEEK_END);
++	if (fsize < 0 || sceIoLseek(fd, 0, SCE_SEEK_SET) != 0) {
++		err = "stat";
++	} else if (fsize < (SceOff)sizeof(pair_cache_hdr) || fsize > PAIR_CACHE_MAX_FILE) {
++		err = "file size";
++	} else if (!pair_read_full(fd, &h, sizeof(pair_cache_hdr))) {
++		err = "header read";
++	} else if ((uint64_t)h.vlen + h.flen + sizeof(pair_cache_hdr) != (uint64_t)fsize) {
++		err = "length";
++	} else {
++		buf = (uint8_t *)vglMalloc(h.vlen + h.flen);
++		if (!buf) {
++			err = "alloc";
++		} else if (!pair_read_full(fd, buf, h.vlen + h.flen)) {
++			err = "payload read";
++		}
++	}
++	sceIoClose(fd);
++	if (!err) {
++		err = pair_cache_apply(p, &h, buf, want);
++	}
++	if (err) {
++		if (buf) {
++			vgl_free(buf);
++		}
++		sceIoRemove(fname);
++		vgl_log("%s:%d %s: Dropped shader pair cache file %s (%s).\n", __FILE__, __LINE__, __func__, fname, err);
++		return GL_FALSE;
++	}
++	pair_bundle_append(&h, buf);
++	vgl_free(buf);
++	return GL_TRUE;
++}
++
++// Called right after both shaders of a pair compiled; failures only cost the cache entry.
++// Returns GL_TRUE once the record went to the bundle (and the .vgp file was attempted).
++static GLboolean pair_cache_store(shader *vs, shader *fs, const char *fname, const pair_cache_hdr *key) {
++	uint32_t vlen = pair_blob_write(vs, NULL);
++	uint32_t flen = pair_blob_write(fs, NULL);
++	if (!vlen || !flen) {
++		vgl_log("%s:%d %s: Not caching %s (blob size %u/%u).\n", __FILE__, __LINE__, __func__, fname, vlen, flen);
++		return GL_FALSE;
++	}
++	uint64_t total = sizeof(pair_cache_hdr) + (uint64_t)vlen + flen;
++	if (total > PAIR_CACHE_MAX_FILE) {
++		return GL_FALSE;
++	}
++	// CPU-only temp buffer: keep it out of vitaGL's GPU-mapped pool
++	uint8_t *buf = (uint8_t *)malloc((uint32_t)total);
++	if (!buf) {
++		return GL_FALSE;
++	}
++	uint8_t *payload = buf + sizeof(pair_cache_hdr);
++	pair_blob vb, fb;
++	if (pair_blob_write(vs, payload) != vlen || pair_blob_write(fs, payload + vlen) != flen) {
++		free(buf);
++		return GL_FALSE;
++	}
++	// Run the loader's parser too, so a file that would always be dropped is never written
++	if (!pair_blob_parse(payload, vlen, &vb) || !pair_blob_parse(payload + vlen, flen, &fb)) {
++		vgl_log("%s:%d %s: Not caching %s (blob check failed).\n", __FILE__, __LINE__, __func__, fname);
++		free(buf);
++		return GL_FALSE;
++	}
++	pair_cache_hdr h = *key;
++	h.magic = PAIR_CACHE_FILE_MAGIC;
++	h.fmt = PAIR_CACHE_FMT;
++	h.vlen = vlen;
++	h.flen = flen;
++	h.payload_hash = XXH3_64bits(payload, vlen + flen);
++	vgl_fast_memcpy(buf, &h, sizeof(pair_cache_hdr));
++	pair_bundle_append(&h, payload);
++	if (precomp_active) {
++		// The bundle record is enough: the game reads the bundle before any .vgp
++		free(buf);
++		pair_cache_writes++;
++		return GL_TRUE;
++	}
++
++	char tmp[256];
++	snprintf(tmp, sizeof(tmp), "%s.tmp", fname);
++	SceUID fd = sceIoOpen(tmp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
++	if (fd < 0) {
++		free(buf);
++		return GL_TRUE;
++	}
++	GLboolean ok = pair_write_full(fd, buf, (uint32_t)total);
++	if (ok) {
++		sceIoSyncByFd(fd, 0);
++	}
++	if (sceIoClose(fd) < 0) {
++		ok = GL_FALSE;
++	}
++	free(buf);
++	if (!ok) {
++		sceIoRemove(tmp);
++		vgl_log("%s:%d %s: Failed to write %s.\n", __FILE__, __LINE__, __func__, tmp);
++		return GL_TRUE;
++	}
++	sceIoRemove(fname);
++	if (sceIoRename(tmp, fname) < 0) {
++		sceIoRemove(tmp);
++		vgl_log("%s:%d %s: Failed to rename %s.\n", __FILE__, __LINE__, __func__, tmp);
++		return GL_TRUE;
++	}
++	pair_cache_writes++;
++	return GL_TRUE;
++}
+ #endif
++
++/* Compiles s->source into s->prog with its matrix and block lists, without registering it on the
++ * shader patcher (Warband port: split out of compile_shader for vglPrecompileShaderPair). */
++static void compile_shader_unregistered(shader *s) {
+ 	// Compiling shader source
+ 	s->prog = shark_compile_shader_extended((const char *)s->source, &s->size, s->type == GL_FRAGMENT_SHADER ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
+ 	if (s->prog) {
+@@ -822,12 +1695,6 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ 		s->source = NULL;
+ 		SceGxmProgram *res = (SceGxmProgram *)vglMalloc(s->size);
+ 		vgl_fast_memcpy((void *)res, (void *)s->prog, s->size);
+-		int r = sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, res, &s->id);
+-#ifdef LOG_ERRORS
+-		if (r) {
+-			vgl_log("%s:%d %s: Program failed to register on sceGxm (%s).\n", __FILE__, __LINE__, __func__, get_gxm_error_literal(r));
+-		}
+-#endif
+ 		s->unif_buf_size = sceGxmProgramGetDefaultUniformBufferSize(res);
+ 		s->prog = res;
+ 		SceShaccCgCompileOutput *cout = (SceShaccCgCompileOutput *)shark_get_internal_compile_output();
+@@ -859,22 +1726,206 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ 	shark_log = NULL;
+ #endif
+ 	shark_clear_output();
+-#ifdef HAVE_SHADER_CACHE
+-	if (!s->prog) {
++}
++
++#define vgl_compile_shader(shd, sv) compile_shader(shd, sv)
++static inline __attribute__((always_inline)) void compile_shader(shader *s, GLboolean save_bindings) {
++	compile_shader_unregistered(s);
++	if (s->prog) {
++		int r = sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, s->prog, &s->id);
++#ifdef LOG_ERRORS
++		if (r) {
++			vgl_log("%s:%d %s: Program failed to register on sceGxm (%s).\n", __FILE__, __LINE__, __func__, get_gxm_error_literal(r));
++		}
++#else
++		(void)r;
++#endif
++	}
++}
++
++/* glLinkProgram's translation and compilation of a pair (glsl_sema_mode must be VGL_MODE_SHADER_PAIR).
++ * reg: register the programs on the shader patcher (GL_FALSE for vglPrecompileShaderPair). */
++static void compile_shader_pair(shader *vs, shader *fs, GLboolean reg) {
++	if (vs->is_glsl || fs->is_glsl) {
++		glsl_translator_set_process(vs, fs);
++	}
++	if (!vs->prog) {
++		if (reg) {
++			vgl_compile_shader(vs, GL_TRUE);
++		} else {
++			compile_shader_unregistered(vs);
++		}
++	}
++	if (!fs->prog) {
++		if (reg) {
++			vgl_compile_shader(fs, GL_TRUE);
++		} else {
++			compile_shader_unregistered(fs);
++		}
++	}
++}
++
++#if defined(HAVE_SHADER_CACHE) && defined(LOG_ERRORS)
++/*
++ * Pair cache verify mode (diagnostics only, LOG_ERRORS builds).
++ * If PAIR_CACHE_VERIFY_FILE exists, every cache hit is also translated and compiled
++ * from copies of the two sources, and the result is compared with what the loader
++ * restored (GXP bytes, uniform buffer size, semantic bindings, matrix and block lists).
++ * The copies are then released; the program keeps the cached shaders.
++ * This costs the full compile time again, so leave the file away for normal runs.
++ */
++#ifndef PAIR_CACHE_VERIFY_FILE
++#define PAIR_CACHE_VERIFY_FILE "ux0:data/warband/shcacheverify"
++#endif
++extern binds_map glsl_bindings_map;
++static int8_t pair_verify_state = -1;
++static uint32_t pair_verify_checked = 0, pair_verify_bad = 0;
++
++static GLboolean pair_verify_enabled(void) {
++	if (pair_verify_state < 0) {
++		SceIoStat st;
++		pair_verify_state = sceIoGetstat(PAIR_CACHE_VERIFY_FILE, &st) >= 0 ? 1 : 0;
++		if (pair_verify_state) {
++			vgl_log("%s:%d %s: Shader pair cache verify mode on (%s).\n", __FILE__, __LINE__, __func__, PAIR_CACHE_VERIFY_FILE);
++		}
++	}
++	return pair_verify_state ? GL_TRUE : GL_FALSE;
++}
++
++static char *pair_verify_dup(const char *src, uint32_t len) {
++	char *r = (char *)vglMalloc(len + 1);
++	if (r) {
++		vgl_fast_memcpy(r, src, len);
++		r[len] = 0;
++	}
++	return r;
++}
++
++static void pair_verify_release(shader *t) {
++	if (!t) {
+ 		return;
+ 	}
+-	cache_fname[fname_len - 21] = 0;
+-	sceIoMkdir(cache_fname, 0777);
+-	cache_fname[fname_len - 21] = '/';
+-	SceUID f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
+-	size_t sz;
+-	void *buf = serialize_shader(NULL, &sz, s, save_bindings);
+-	sceIoWrite(f, buf, sz);
+-	sceIoClose(f);
+-	vgl_free(buf);
+-#endif
++	if (t->prog) {
++		sceGxmShaderPatcherUnregisterProgram(gxm_shader_patcher, t->id);
++		vgl_free((void *)t->prog);
++	}
++	while (t->mat) {
++		matrix_uniform *m = (matrix_uniform *)t->mat->chain;
++		vgl_free(t->mat);
++		t->mat = m;
++	}
++	while (t->unif_blk) {
++		block_uniform *b = (block_uniform *)t->unif_blk->chain;
++		vgl_free(t->unif_blk);
++		t->unif_blk = b;
++	}
++	if (t->source) {
++		vgl_free(t->source);
++	}
++	vgl_free(t);
++}
++
++// Returns a short description of the first difference, or NULL if both shaders match
++static const char *pair_verify_cmp(const shader *ref, const shader *got, uint32_t *at) {
++	*at = 0;
++	if (!ref->prog) {
++		return "fresh compile failed";
++	}
++	uint32_t rs = sceGxmProgramGetSize(ref->prog), gs = sceGxmProgramGetSize(got->prog);
++	if (rs != gs) {
++		*at = gs;
++		return "gxp size";
++	}
++	const uint8_t *a = (const uint8_t *)ref->prog, *b = (const uint8_t *)got->prog;
++	for (uint32_t i = 0; i < rs; i++) {
++		if (a[i] != b[i]) {
++			*at = i;
++			return "gxp bytes";
++		}
++	}
++	if (ref->unif_buf_size != got->unif_buf_size) {
++		*at = got->unif_buf_size;
++		return "uniform buffer size";
++	}
++	if (memcmp(&ref->semantics, &got->semantics, sizeof(binds_map))) {
++		return "semantics";
++	}
++	uintptr_t rb = (uintptr_t)vglProgramGetParameterBase(ref->prog), gb = (uintptr_t)vglProgramGetParameterBase(got->prog);
++	const matrix_uniform *rm = ref->mat, *gm = got->mat;
++	for (; rm && gm; rm = (const matrix_uniform *)rm->chain, gm = (const matrix_uniform *)gm->chain, (*at)++) {
++		uintptr_t ro = rm->ptr ? (uintptr_t)rm->ptr - rb : (uintptr_t)-1;
++		uintptr_t go = gm->ptr ? (uintptr_t)gm->ptr - gb : (uintptr_t)-1;
++		if (ro != go) {
++			return "matrix list entry";
++		}
++	}
++	if (rm || gm) {
++		return "matrix list length";
++	}
++	const block_uniform *rk = ref->unif_blk, *gk = got->unif_blk;
++	for (*at = 0; rk && gk; rk = (const block_uniform *)rk->chain, gk = (const block_uniform *)gk->chain, (*at)++) {
++		if (rk->idx != gk->idx || strcmp(rk->name, gk->name) || strcmp(rk->block_name, gk->block_name)) {
++			return "block list entry";
++		}
++	}
++	if (rk || gk) {
++		return "block list length";
++	}
++	return NULL;
+ }
+ 
++// Called on a hit; vsrc/fsrc are vglMalloc'd copies of the raw sources and are consumed here
++static void pair_verify_hit(program *p, char *vsrc, uint32_t vlen, char *fsrc, uint32_t flen, const char *fname) {
++	shader *tv = (shader *)vglCalloc(1, sizeof(shader));
++	shader *tf = (shader *)vglCalloc(1, sizeof(shader));
++	if (!tv || !tf) {
++		vgl_free(vsrc);
++		vgl_free(fsrc);
++		pair_verify_release(tv);
++		pair_verify_release(tf);
++		return;
++	}
++	tv->type = GL_VERTEX_SHADER;
++	tv->is_glsl = GL_TRUE;
++	tv->source = vsrc;
++	tv->size = vlen;
++	tf->type = GL_FRAGMENT_SHADER;
++	tf->is_glsl = GL_TRUE;
++	tf->source = fsrc;
++	tf->size = flen;
++
++	// Same translator state as a miss at this point would see; restored afterwards
++	binds_map saved_map;
++	vgl_fast_memcpy(&saved_map, &glsl_bindings_map, sizeof(binds_map));
++	GLboolean saved_first = glsl_is_first_shader;
++	if (!saved_first) {
++		vgl_log("%s:%d %s: Translator was not at a pair start before %s.\n", __FILE__, __LINE__, __func__, fname);
++	}
++	glsl_translator_set_process(tv, tf);
++	compile_shader(tv, GL_TRUE);
++	compile_shader(tf, GL_TRUE);
++	vgl_fast_memcpy(&glsl_bindings_map, &saved_map, sizeof(binds_map));
++	glsl_is_first_shader = saved_first;
++
++	uint32_t at_v, at_f;
++	const char *ev = pair_verify_cmp(tv, p->vshader, &at_v);
++	const char *ef = pair_verify_cmp(tf, p->fshader, &at_f);
++	pair_verify_checked++;
++	if (ev || ef) {
++		pair_verify_bad++;
++		if (pair_verify_bad <= 16) {
++			vgl_log("%s:%d %s: Cache hit differs from a fresh compile in %s: vertex %s (%u), fragment %s (%u).\n", __FILE__, __LINE__, __func__, fname,
++				ev ? ev : "ok", at_v, ef ? ef : "ok", at_f);
++		}
++	}
++	if ((pair_verify_checked & 31) == 0) {
++		vgl_log("%s:%d %s: Shader pair verify: %u hits checked, %u differ.\n", __FILE__, __LINE__, __func__, pair_verify_checked, pair_verify_bad);
++	}
++	pair_verify_release(tv);
++	pair_verify_release(tf);
++}
++#endif
++
+ void reset_custom_shaders(void) {
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	vgl_memset(&vertex_layout_cache, 0, sizeof(vertex_layout_cache));
+@@ -1169,6 +2220,30 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ #endif
+ }
+ 
++// Warband port: does the next draw read a buffer that sits on the OOM stand-in and is larger
++// than it (vbo oom_short, mem_utils.h)? Reads the same attributes the draw itself reads (the program's
++// attr_map, enabled arrays with a VBO), and the bound IBO for indexed draws. The fixed-function path
++// (unused by the port) is checked for the IBO only.
++GLboolean vgl_draw_reads_oom_short(GLboolean indexed) {
++	if (indexed) {
++		vbo *ib = (vbo *)cur_vao->index_array_unit;
++		if (ib && ib->oom_short)
++			return GL_TRUE;
++	}
++	if (cur_program == 0)
++		return GL_FALSE;
++	program *p = &progs[cur_program - 1];
++	for (int i = 0; i < p->attr_num; i++) {
++		uint8_t attr_idx = p->attr_map[i];
++		if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
++			vbo *b = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx];
++			if (b && b->oom_short)
++				return GL_TRUE;
++		}
++	}
++	return GL_FALSE;
++}
++
+ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean instanced) {
+ #ifdef HAVE_PROFILING
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+@@ -2058,17 +3133,8 @@ void glGetShaderSource(GLuint handle, GLsizei bufSize, GLsizei *length, GLchar *
+ 	}
+ }
+ 
+-void glShaderSource(GLuint handle, GLsizei count, const GLchar *const *string, const GLint *length) {
+-	THREAD_SAFE()
+-
+-#ifndef SKIP_ERROR_HANDLING
+-	if (count < 0 || count > 512) {
+-		SET_GL_ERROR(GL_INVALID_VALUE)
+-	}
+-#endif
+-	// Grabbing passed shader
+-	shader *s = shaders[handle - 1];
+-	
++// glShaderSource's copy of the source; shared with vglPrecompileShaderPair (Warband port)
++static void shader_set_source(shader *s, GLsizei count, const GLchar *const *string, const GLint *length) {
+ 	uint32_t size = 1;
+ 	size_t lengths[512];
+ 
+@@ -2093,6 +3159,19 @@ void glShaderSource(GLuint handle, GLsizei count, const GLchar *const *string, c
+ 	s->size = size;
+ }
+ 
++void glShaderSource(GLuint handle, GLsizei count, const GLchar *const *string, const GLint *length) {
++	THREAD_SAFE()
++
++#ifndef SKIP_ERROR_HANDLING
++	if (count < 0 || count > 512) {
++		SET_GL_ERROR(GL_INVALID_VALUE)
++	}
++#endif
++	// Grabbing passed shader
++	shader *s = shaders[handle - 1];
++	shader_set_source(s, count, string, length);
++}
++
+ void glShaderBinary(GLsizei count, const GLuint *handles, GLenum binaryFormat, const void *binary, GLsizei length) {
+ 	THREAD_SAFE()
+ 
+@@ -2118,26 +3197,6 @@ void glCompileShader(GLuint handle) {
+ 		return;
+ 	}
+ 
+-#ifdef HAVE_SHADER_CACHE
+-	char fname[256];
+-	uint64_t hash = XXH3_64bits(s->source, s->size);
+-	uint8_t subdir_hash = hash >> 56;
+-	int fname_len = sprintf(fname, "%s/%s/%02X/%016llX.gxp", vgl_shader_cache_path, s->type == GL_VERTEX_SHADER ? "v" : "f", subdir_hash, hash);
+-	SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777);
+-	if (f >= 0) {
+-		vgl_free(s->source);
+-		s->source = NULL;
+-		size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+-		sceIoLseek(f, 0, SCE_SEEK_SET);
+-		void *buf = vglMalloc(sz);
+-		sceIoRead(f, buf, sz);
+-		sceIoClose(f);
+-		unserialize_shader(buf, sz, s, GL_FALSE);
+-		vgl_free(buf);
+-		return;
+-	}
+-#endif
+-
+ 	if (s->is_glsl) {
+ 		glsl_translator_process(s);
+ 	}
+@@ -2371,6 +3430,15 @@ void glDeleteProgram(GLuint prog) {
+ 	// Releasing both vertex and fragment programs from sceGxmShaderPatcher
+ 	if (p->status) {
+ 		sceGxmFinish(gxm_context);
++#ifdef LOG_ERRORS
++		// Mark the entries so a location kept by the app is recognised until the memory is reused
++		for (uint32_t i = 0; p->vert_uniforms && i < p->vert_uniforms_num; i++) {
++			p->vert_uniforms[i].tag = UNIFORM_TAG_DEAD;
++		}
++		for (uint32_t i = 0; p->frag_uniforms && i < p->frag_uniforms_num; i++) {
++			p->frag_uniforms[i].tag = UNIFORM_TAG_DEAD;
++		}
++#endif
+ 		if (p->vert_uniforms) {
+ 			vgl_free(p->vert_uniforms);
+ 			if (p->unif_vbuffer) {
+@@ -2522,62 +3590,56 @@ void glLinkProgram(GLuint progr) {
+ 	if (glsl_sema_mode == VGL_MODE_POSTPONED && (p->vshader->is_glsl || p->fshader->is_glsl)) {
+ 		glsl_sema_mode = VGL_MODE_SHADER_PAIR;
+ #ifdef HAVE_SHADER_CACHE
+-		char frag_fname[256], vert_fname[256];
+-		int fname_len;
+-		char *fname;
+-		if (!p->vshader->prog) {
+-			uint64_t hash = XXH3_64bits(p->vshader->source, p->vshader->size);
+-			uint8_t subdir_hash = hash >> 56;
+-			fname_len = sprintf(vert_fname, "%s/v/%02X/%016llX.gxp", vgl_shader_cache_path, subdir_hash, hash);
+-			SceUID f = sceIoOpen(vert_fname, SCE_O_RDONLY, 0777);
+-			if (f >= 0) {
+-				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+-				sceIoLseek(f, 0, SCE_SEEK_SET);
+-				void *buf = vglMalloc(sz);
+-				sceIoRead(f, buf, sz);
+-				sceIoClose(f);
+-				unserialize_shader(buf, sz, p->vshader, GL_TRUE);
+-				vgl_free(buf);
+-			}
+-		}
+-		if (!p->fshader->prog) {
+-			uint64_t hash = XXH3_64bits(p->fshader->source, p->fshader->size);
+-			uint8_t subdir_hash = hash >> 56;
+-			fname_len = sprintf(frag_fname, "%s/f/%02X/%016llX.gxp", vgl_shader_cache_path, subdir_hash, hash);
+-			SceUID f = sceIoOpen(frag_fname, SCE_O_RDONLY, 0777);
+-			if (f >= 0) {
+-				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+-				sceIoLseek(f, 0, SCE_SEEK_SET);
+-				void *buf = vglMalloc(sz);
+-				sceIoRead(f, buf, sz);
+-				sceIoClose(f);
+-				unserialize_shader(buf, sz, p->fshader, GL_TRUE);
+-				vgl_free(buf);
++		// Pair cache: key from both raw sources, taken before translation frees them
++		GLboolean pair_store = GL_FALSE;
++		char pair_fname[256];
++		pair_cache_hdr pair_key;
++		if (pair_cache_eligible(p)) {
++			pair_cache_make_key(p->vshader, p->fshader, &pair_key, pair_fname, sizeof(pair_fname));
++#ifdef LOG_ERRORS
++			// Verify mode: keep the raw sources, the loader frees them on a hit
++			char *pair_vsrc = NULL, *pair_fsrc = NULL;
++			if (pair_verify_enabled()) {
++				pair_vsrc = pair_verify_dup(p->vshader->source, p->vshader->size);
++				pair_fsrc = pair_verify_dup(p->fshader->source, p->fshader->size);
+ 			}
+-		}
+ #endif
+-		if (!p->vshader->prog || !p->fshader->prog) {
+-			if (p->vshader->is_glsl || p->fshader->is_glsl) {
+-				glsl_translator_set_process(p->vshader, p->fshader);
+-			}
+-			if (!p->vshader->prog) {
+-#ifdef HAVE_SHADER_CACHE
+-				fname = vert_fname;
++			if (pair_cache_load(p, pair_fname, &pair_key)) {
++				pair_cache_hits++;
++#ifdef LOG_ERRORS
++				if (pair_vsrc && pair_fsrc) {
++					pair_verify_hit(p, pair_vsrc, pair_key.vsrc_len, pair_fsrc, pair_key.fsrc_len, pair_fname);
++					pair_vsrc = pair_fsrc = NULL;
++				}
+ #endif
+-				vgl_compile_shader(p->vshader, GL_TRUE);
++			} else {
++				pair_cache_misses++;
++				pair_store = GL_TRUE;
+ 			}
+-			if (!p->fshader->prog) {
+-#ifdef HAVE_SHADER_CACHE
+-				fname = frag_fname;
+-#endif
+-				vgl_compile_shader(p->fshader, GL_TRUE);
++#ifdef LOG_ERRORS
++			if (pair_vsrc) {
++				vgl_free(pair_vsrc);
+ 			}
++			if (pair_fsrc) {
++				vgl_free(pair_fsrc);
++			}
++#endif
++			pair_cache_report();
++		}
++#endif
++		if (!p->vshader->prog || !p->fshader->prog) {
++			compile_shader_pair(p->vshader, p->fshader, GL_TRUE);
+ #ifndef SKIP_ERROR_HANDLING
+ 			if (!p->vshader->prog || !p->fshader->prog) {
+ 				vgl_log("%s:%d: %s: %s shader failed to compile.\n", __FILE__, __LINE__, __func__, p->fshader->prog ? "vertex" : "fragment");
+ 				glsl_sema_mode = VGL_MODE_POSTPONED;
+ 				return;
+ 			}
++#endif
++#ifdef HAVE_SHADER_CACHE
++			if (pair_store && p->vshader->prog && p->fshader->prog) {
++				pair_cache_store(p->vshader, p->fshader, pair_fname, &pair_key);
++			}
+ #endif
+ 		}
+ 
+@@ -2634,7 +3696,8 @@ void glLinkProgram(GLuint progr) {
+ 		ptr += 4;
+ 	}
+ 	if (p->frag_uniforms_num) {
+-		p->frag_uniforms = (uniform *)vglMalloc(sizeof(uniform) * p->frag_uniforms_num);
++		// Zeroed: sampler entries never get vptr/fptr, and vgl_fill_uniform_data must not see heap leftovers there
++		p->frag_uniforms = (uniform *)vglCalloc(p->frag_uniforms_num, sizeof(uniform));
+ 		ptr = _ptr;
+ 		j = 0;
+ 		for (i = 0; i < cnt; i++) {
+@@ -2646,7 +3709,10 @@ void glLinkProgram(GLuint progr) {
+ 					p->max_frag_texunit_idx = texunit_idx;
+ 				}
+ 				uniform *u = &p->frag_uniforms[j++];
++				UNIFORM_SET_LIVE(u);
+ 				u->ptr = param;
++				u->vptr = NULL;
++				u->fptr = NULL;
+ 				u->type = sceGxmProgramParameterIsSamplerCube(param) ? UNIFORM_CUBE_SAMPLER : UNIFORM_SAMPLER;
+ 				u->sampler_index = 0;
+ 				p->frag_texunits[texunit_idx - 1] = u;
+@@ -2667,6 +3733,7 @@ void glLinkProgram(GLuint progr) {
+ #endif
+ 			} else if (cat == SCE_GXM_PARAMETER_CATEGORY_UNIFORM && sceGxmProgramParameterGetContainerIndex(param) == UBOS_NUM) {
+ 				uniform *u = &p->frag_uniforms[j++];
++				UNIFORM_SET_LIVE(u);
+ 				u->ptr = param;
+ 				u->vptr = NULL;
+ 				u->fptr = (uint8_t *)p->unif_fbuffer + sceGxmProgramParameterGetResourceIndex(param) * 4;
+@@ -2741,7 +3808,7 @@ void glLinkProgram(GLuint progr) {
+ 		ptr += 4;
+ 	}
+ 	if (p->vert_uniforms_num) {
+-		p->vert_uniforms = (uniform *)vglMalloc(sizeof(uniform) * p->vert_uniforms_num);
++		p->vert_uniforms = (uniform *)vglCalloc(p->vert_uniforms_num, sizeof(uniform)); // Zeroed, see frag_uniforms
+ 		j = 0;
+ 		ptr = _ptr;
+ 		for (i = 0; i < cnt; i++) {
+@@ -2753,12 +3820,16 @@ void glLinkProgram(GLuint progr) {
+ 					p->max_vert_texunit_idx = texunit_idx;
+ 				}
+ 				uniform *u = &p->vert_uniforms[j++];
++				UNIFORM_SET_LIVE(u);
+ 				u->ptr = param;
++				u->vptr = NULL;
++				u->fptr = NULL;
+ 				u->type = sceGxmProgramParameterIsSamplerCube(param) ? UNIFORM_CUBE_SAMPLER : UNIFORM_SAMPLER;
+ 				u->sampler_index = 0;
+ 				p->vert_texunits[texunit_idx - 1] = u;
+ 			} else if (cat == SCE_GXM_PARAMETER_CATEGORY_UNIFORM && sceGxmProgramParameterGetContainerIndex(param) == UBOS_NUM) {
+ 				uniform *u = &p->vert_uniforms[j++];
++				UNIFORM_SET_LIVE(u);
+ 				u->ptr = param;
+ 				u->type = UNIFORM_DATA;
+ 				u->vptr = (uint8_t *)p->unif_vbuffer + sceGxmProgramParameterGetResourceIndex(param) * 4;
+@@ -2948,35 +4019,100 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
+ 	return -1;
+ }
+ 
+-#define vgl_fill_uniform_data(p, type, size, count) { \
+-	if (count == 1 && size >= 1 && size <= 4 && offs == 0 && (type == SCE_GXM_PARAMETER_TYPE_F32 || type == SCE_GXM_PARAMETER_TYPE_S32)) { \
++#ifdef LOG_ERRORS
++#define UNIFORM_LOG_BAD_TYPE() \
++	uniform_bad_type_cnt++; \
++	if (UNIFORM_LOG_DUE(uniform_bad_type_cnt)) { \
++		vgl_log("%s:%d %s: Value setter on sampler uniform %s (location 0x%08X), skipped (%u so far).\n", __FILE__, __LINE__, __func__, \
++			sceGxmProgramParameterGetName(u->ptr), (unsigned)location, uniform_bad_type_cnt); \
++	}
++#define UNIFORM_LOG_BAD_COUNT(n, arr) \
++	uniform_bad_count_cnt++; \
++	if (UNIFORM_LOG_DUE(uniform_bad_count_cnt)) { \
++		vgl_log("%s:%d %s: %u rows at offset %d for uniform %s with %u rows, clamped (%u so far).\n", __FILE__, __LINE__, __func__, \
++			(unsigned)(n), (int)offs, sceGxmProgramParameterGetName(u->ptr), (unsigned)(arr), uniform_bad_count_cnt); \
++	}
++#else
++#define UNIFORM_LOG_BAD_TYPE()
++#define UNIFORM_LOG_BAD_COUNT(n, arr)
++#endif
++
++/*
++ * Draws index texture_units[] and samplers[] (COMBINED_TEXTURE_IMAGE_UNITS_NUM entries) with sampler_index,
++ * so a unit outside that range is rejected (GL_INVALID_VALUE in GL) instead of being truncated to uint8_t.
++ */
++#ifdef LOG_ERRORS
++#define UNIFORM_LOG_BAD_SAMPLER(v) \
++	uniform_bad_sampler_cnt++; \
++	if (UNIFORM_LOG_DUE(uniform_bad_sampler_cnt)) { \
++		vgl_log("%s:%d %s: Texture unit %d for sampler %s is out of range, ignored (%u so far).\n", __FILE__, __LINE__, __func__, \
++			(int)(v), sceGxmProgramParameterGetName(u->ptr), uniform_bad_sampler_cnt); \
++	}
++#else
++#define UNIFORM_LOG_BAD_SAMPLER(v)
++#endif
++#define UNIFORM_SET_SAMPLER(u, v) \
++	do { \
++		GLint _vgl_unit = (v); \
++		if (_vgl_unit < 0 || _vgl_unit >= COMBINED_TEXTURE_IMAGE_UNITS_NUM) { \
++			UNIFORM_LOG_BAD_SAMPLER(_vgl_unit) \
++		} else { \
++			(u)->sampler_index = _vgl_unit; \
++		} \
++	} while (0)
++
++/*
++ * Sampler entries have no data storage (vptr/fptr are NULL), so value setters on them are ignored.
++ * Writes are limited to the rows the parameter has (matrices count one row per column vector),
++ * so an oversized count can't run past the default uniform buffer into a neighbouring allocation.
++ */
++#define vgl_fill_uniform_data(src_, type_, size_, count_) { \
++	UNIFORM_CHECK_LOC() \
++	if (u->type != UNIFORM_DATA) { \
++		UNIFORM_LOG_BAD_TYPE() \
++		return; \
++	} \
++	uint32_t _vgl_rows = (count_); \
++	if (_vgl_rows == 1 && (size_) >= 1 && (size_) <= 4 && offs == 0 && ((type_) == SCE_GXM_PARAMETER_TYPE_F32 || (type_) == SCE_GXM_PARAMETER_TYPE_S32)) { \
+ 		const SceGxmParameterType dst_type = sceGxmProgramParameterGetType(u->ptr); \
+-		if (dst_type == type) { \
++		if (dst_type == (type_)) { \
+ 			if (u->vptr) { \
+-				__builtin_memcpy(u->vptr, p, size * sizeof(uint32_t)); \
++				__builtin_memcpy(u->vptr, (src_), (size_) * sizeof(uint32_t)); \
+ 				dirty_shader_vert_unifs = GL_TRUE; \
+ 			} \
+ 			if (u->fptr) { \
+-				__builtin_memcpy(u->fptr, p, size * sizeof(uint32_t)); \
++				__builtin_memcpy(u->fptr, (src_), (size_) * sizeof(uint32_t)); \
+ 				dirty_shader_frag_unifs = GL_TRUE; \
+ 			} \
+ 		} else { \
+ 			if (u->vptr) { \
+-				vglSetUniformData(u->vptr, dst_type, offs, count, size, p, type); \
++				vglSetUniformData(u->vptr, dst_type, offs, 1, (size_), (src_), (type_)); \
+ 				dirty_shader_vert_unifs = GL_TRUE; \
+ 			} \
+ 			if (u->fptr) { \
+-				vglSetUniformData(u->fptr, dst_type, offs, count, size, p, type); \
++				vglSetUniformData(u->fptr, dst_type, offs, 1, (size_), (src_), (type_)); \
+ 				dirty_shader_frag_unifs = GL_TRUE; \
+ 			} \
+ 		} \
+ 	} else { \
++		if ((int32_t)_vgl_rows <= 0) { /* count 0 writes nothing; a negative count is GL_INVALID_VALUE */ \
++			return; \
++		} \
++		const uint32_t _vgl_arr = sceGxmProgramParameterGetArraySize(u->ptr); \
++		if ((uint32_t)offs >= _vgl_arr) { \
++			UNIFORM_LOG_BAD_COUNT(_vgl_rows, _vgl_arr) \
++			return; \
++		} \
++		if (_vgl_rows > _vgl_arr - (uint32_t)offs) { \
++			UNIFORM_LOG_BAD_COUNT(_vgl_rows, _vgl_arr) \
++			_vgl_rows = _vgl_arr - (uint32_t)offs; \
++		} \
+ 		if (u->vptr) { \
+-			vglSetUniformData(u->vptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
++			vglSetUniformData(u->vptr, sceGxmProgramParameterGetType(u->ptr), offs, _vgl_rows, (size_), (src_), (type_)); \
+ 			dirty_shader_vert_unifs = GL_TRUE; \
+ 		} \
+ 		if (u->fptr) { \
+-			vglSetUniformData(u->fptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
++			vglSetUniformData(u->fptr, sceGxmProgramParameterGetType(u->ptr), offs, _vgl_rows, (size_), (src_), (type_)); \
+ 			dirty_shader_frag_unifs = GL_TRUE; \
+ 		} \
+ 	} \
+@@ -2995,8 +4131,9 @@ inline void glUniform1i(GLint location, GLint v0) {
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
++	UNIFORM_CHECK_LOC()
+ 	if (u->type != UNIFORM_DATA) { // Sampler
+-		u->sampler_index = v0;
++		UNIFORM_SET_SAMPLER(u, v0);
+ 	} else { // Regular Uniform
+ 		vgl_fill_uniform_data(&v0, SCE_GXM_PARAMETER_TYPE_S32, 1, 1)
+ 	}
+@@ -3019,8 +4156,9 @@ inline void glUniform1iv(GLint location, GLsizei count, const GLint *value) {
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 	
+ 	// Setting passed value to desired uniform
++	UNIFORM_CHECK_LOC()
+ 	if (u->type != UNIFORM_DATA) { // Sampler
+-		u->sampler_index = value[0];
++		UNIFORM_SET_SAMPLER(u, value[0]);
+ 	} else { // Regular Uniform
+ 		vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_S32, 1, count)
+ 	}
+@@ -3790,6 +4928,11 @@ void glBindAttribLocation(GLuint prog, GLuint index, const GLchar *name) {
+ 	
+ 	// If we use VGL_MODE_POSTPONED, we perform attributes binding in glLinkProgram
+ 	if (glsl_sema_mode == VGL_MODE_POSTPONED && p->vshader->is_glsl) {
++		// The map holds VERTEX_ATTRIBS_NUM entries of 64-char names; never write past it
++		if (index >= VERTEX_ATTRIBS_NUM || p->num_glsl_attr >= VERTEX_ATTRIBS_NUM || strlen(name) >= sizeof(((attr_mapping *)0)->name)) {
++			vgl_log("%s:%d %s: Attribute binding %u for %s not stored (%u already).\n", __FILE__, __LINE__, __func__, index, name, p->num_glsl_attr);
++			return;
++		}
+ 		if (!p->glsl_attr_map) {
+ 			p->glsl_attr_map = vglMalloc(sizeof(attr_mapping) * VERTEX_ATTRIBS_NUM);
+ 		}
+@@ -3803,8 +4946,12 @@ void glBindAttribLocation(GLuint prog, GLuint index, const GLchar *name) {
+ 	if (param == NULL || sceGxmProgramParameterGetCategory(param) != SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE) {
+ 		return;
+ 	}
++	if (index >= VERTEX_ATTRIBS_NUM) { // p->attr has VERTEX_ATTRIBS_NUM entries
++		vgl_log("%s:%d %s: Attribute index %u for %s is out of range.\n", __FILE__, __LINE__, __func__, index, name);
++		return;
++	}
+ 	uint32_t attr_index = sceGxmProgramParameterGetResourceIndex(param);
+-	
++
+ 	// Swapping any previously made bind to the requested attribute
+ 	for (int i = 0; i < p->attr_highest_idx; i++) {
+ 		if (p->attr[i].regIndex == attr_index) {
+@@ -4203,3 +5350,279 @@ void vglShaderGxpBinary(GLsizei count, const GLuint *handles, const void *binary
+ 	sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, s->prog, &s->id);
+ 	s->unif_buf_size = sceGxmProgramGetDefaultUniformBufferSize(s->prog);
+ }
++
++#ifdef HAVE_SHADER_CACHE
++/*
++ * Warband port: fill the shader pair cache ahead of time (the installer, before vglInit).
++ * vglPrecompileShaderPair goes through the same code as glShaderSource + glLinkProgram in
++ * VGL_MODE_POSTPONED (shader_set_source, pair_cache_make_key, compile_shader_pair,
++ * pair_cache_store), only without registering the programs on sceGxm, so the game's later
++ * link of the same two sources is a cache hit. Single thread; no GL call may run meanwhile.
++ */
++typedef struct {
++	uint64_t hv, hf, tag;
++	uint32_t vsrc_len, fsrc_len;
++} precomp_entry;
++extern binds_map glsl_bindings_map;
++static precomp_entry *precomp_known;
++static uint32_t precomp_known_n, precomp_known_cap;
++static GLboolean precomp_active, precomp_own_heap, precomp_own_shark;
++static binds_map precomp_saved_map;
++static GLboolean precomp_saved_first;
++
++static void precomp_known_add(const pair_cache_hdr *h) {
++	if (precomp_known_n == precomp_known_cap) {
++		uint32_t cap = precomp_known_cap ? precomp_known_cap * 2 : 256;
++		precomp_entry *n = (precomp_entry *)realloc(precomp_known, cap * sizeof(precomp_entry));
++		if (!n) {
++			return;
++		}
++		precomp_known = n;
++		precomp_known_cap = cap;
++	}
++	precomp_entry *e = &precomp_known[precomp_known_n++];
++	e->hv = h->hv;
++	e->hf = h->hf;
++	e->tag = h->tag;
++	e->vsrc_len = h->vsrc_len;
++	e->fsrc_len = h->fsrc_len;
++}
++
++static void precomp_index_cb(const pair_cache_hdr *h, uint32_t off, void *arg) {
++	precomp_known_add(h);
++}
++
++// Same match as pair_cache_load's bundle lookup (plus the source lengths it checks next)
++static GLboolean precomp_known_has(const pair_cache_hdr *k) {
++	for (uint32_t i = 0; i < precomp_known_n; i++) {
++		const precomp_entry *e = &precomp_known[i];
++		if (e->hv == k->hv && e->hf == k->hf && e->tag == k->tag && e->vsrc_len == k->vsrc_len && e->fsrc_len == k->fsrc_len) {
++			return GL_TRUE;
++		}
++	}
++	return GL_FALSE;
++}
++
++// A single .vgp file for this key (its name has no tag: check the header as pair_cache_apply does)
++static GLboolean precomp_vgp_matches(const char *fname, const pair_cache_hdr *k) {
++	SceUID fd = sceIoOpen(fname, SCE_O_RDONLY, 0);
++	if (fd < 0) {
++		return GL_FALSE;
++	}
++	pair_cache_hdr h;
++	GLboolean ok = pair_read_full(fd, &h, sizeof(h));
++	sceIoClose(fd);
++	return ok && h.magic == PAIR_CACHE_FILE_MAGIC && h.fmt == PAIR_CACHE_FMT && h.tag == k->tag && h.hv == k->hv && h.hf == k->hf && h.vsrc_len == k->vsrc_len && h.fsrc_len == k->fsrc_len;
++}
++
++/* A torn tail (an interrupted append) or an old-format record ends pair_bundle_walk, so the game
++ * never sees records appended after it: keep only the valid part (tmp + rename). */
++static void precomp_bundle_trim(const uint8_t *buf, uint32_t used, uint32_t size) {
++	char tmp[272];
++	snprintf(tmp, sizeof(tmp), "%s.tmp", pair_bundle_path);
++	if (used) {
++		SceUID fd = sceIoOpen(tmp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
++		if (fd < 0) {
++			return;
++		}
++		GLboolean ok = pair_write_full(fd, buf, used);
++		if (ok) {
++			sceIoSyncByFd(fd, 0);
++		}
++		if (sceIoClose(fd) < 0) {
++			ok = GL_FALSE;
++		}
++		if (!ok) {
++			sceIoRemove(tmp);
++			return;
++		}
++	}
++	sceIoRemove(pair_bundle_path);
++	if (used && sceIoRename(tmp, pair_bundle_path) < 0) {
++		sceIoRemove(tmp);
++	}
++	vgl_log("%s:%d %s: Shader pair bundle trimmed from %u to %u bytes.\n", __FILE__, __LINE__, __func__, size, used);
++}
++
++/* Indexes (cb) the valid records and trims what follows them. A bundle over PAIR_BUNDLE_MAX is
++ * never read by the game, so appending to it would be lost: start it again. */
++static void precomp_bundle_check(void (*cb)(const pair_cache_hdr *h, uint32_t off, void *arg)) {
++	uint32_t size = 0, used = 0;
++	uint8_t *buf = pair_bundle_load_file(&size);
++	if (buf) {
++		pair_bundle_walk(buf, size, cb, NULL, 0xFFFFFFFF, &used);
++		if (used < size) {
++			precomp_bundle_trim(buf, used, size);
++		}
++		free(buf);
++		return;
++	}
++	SceIoStat st;
++	if (sceIoGetstat(pair_bundle_path, &st) >= 0 && st.st_size > PAIR_BUNDLE_MAX) {
++		sceIoRemove(pair_bundle_path);
++		vgl_log("%s:%d %s: Shader pair bundle over %u bytes, removed.\n", __FILE__, __LINE__, __func__, PAIR_BUNDLE_MAX);
++	}
++}
++
++static void precomp_noindex_cb(const pair_cache_hdr *h, uint32_t off, void *arg) {
++}
++
++static GLboolean precomp_setup_cache(void) {
++	if (!vgl_shader_cache_path[0]) {
++		vgl_shader_cache_setup_path(); // vglInit sets the same path again later
++	}
++	return pair_cache_enabled();
++}
++
++static void precomp_release(shader *s) {
++	if (s->prog) {
++		vgl_free((void *)s->prog);
++	}
++	while (s->mat) {
++		matrix_uniform *m = (matrix_uniform *)s->mat->chain;
++		vgl_free(s->mat);
++		s->mat = m;
++	}
++	while (s->unif_blk) {
++		block_uniform *b = (block_uniform *)s->unif_blk->chain;
++		vgl_free(s->unif_blk);
++		s->unif_blk = b;
++	}
++#ifdef HAVE_SHARK_LOG
++	if (s->log) {
++		vgl_free(s->log);
++	}
++#endif
++	if (s->source) {
++		vgl_free(s->source);
++	}
++}
++
++uint64_t vglPrecompileTag(void) {
++	if (glsl_sema_mode != VGL_MODE_POSTPONED) {
++		return 0;
++	}
++	return precomp_setup_cache() ? pair_cache_tag() : 0;
++}
++
++int vglPrecompileBegin(void) {
++	if (precomp_active) {
++		return 0;
++	}
++	if (glsl_sema_mode != VGL_MODE_POSTPONED) {
++		return -1; // The pair cache exists only in this mode
++	}
++	if (!vgl_mem_external_known()) {
++		// Before vglInit: vgl_free must know malloc'd pointers (vglMalloc falls back to malloc)
++		vgl_mem_external_detect();
++		precomp_own_heap = GL_TRUE;
++	}
++	if (!precomp_setup_cache()) {
++		goto fail;
++	}
++	pair_bundle_set_path();
++	precomp_bundle_check(precomp_index_cb);
++	if (!is_shark_online) {
++		if (!start_shader_compiler_logged()) {
++			goto fail;
++		}
++		precomp_own_shark = GL_TRUE;
++	}
++	vgl_fast_memcpy(&precomp_saved_map, &glsl_bindings_map, sizeof(binds_map));
++	precomp_saved_first = glsl_is_first_shader;
++	precomp_active = GL_TRUE;
++	vgl_log("%s:%d %s: %u pairs already in the bundle.\n", __FILE__, __LINE__, __func__, precomp_known_n);
++	return 0;
++fail:
++	free(precomp_known);
++	precomp_known = NULL;
++	precomp_known_n = precomp_known_cap = 0;
++	if (precomp_own_heap) {
++		vgl_mem_external_forget();
++		precomp_own_heap = GL_FALSE;
++	}
++	return -2;
++}
++
++int vglPrecompileShaderPair(const char *vsrc, int vlen, const char *fsrc, int flen) {
++	if (!precomp_active || !vsrc || !fsrc) {
++		return -1;
++	}
++	shader vs, fs;
++	vgl_memset(&vs, 0, sizeof(shader));
++	vgl_memset(&fs, 0, sizeof(shader));
++	vs.type = GL_VERTEX_SHADER;
++	fs.type = GL_FRAGMENT_SHADER;
++	vs.is_glsl = fs.is_glsl = GL_TRUE;
++	const GLchar *vp = vsrc, *fp = fsrc;
++	GLint vl = vlen, fl = flen;
++	shader_set_source(&vs, 1, &vp, &vl);
++	shader_set_source(&fs, 1, &fp, &fl);
++
++	int r;
++	pair_cache_hdr key;
++	char fname[256];
++	if (!pair_cache_eligible_pair(&vs, &fs)) {
++		r = -1;
++	} else {
++		pair_cache_make_key(&vs, &fs, &key, fname, sizeof(fname));
++		if (precomp_known_has(&key) || precomp_vgp_matches(fname, &key)) {
++			r = 0; // The game finds it in the bundle, or in the .vgp (then appends it to the bundle)
++		} else {
++			// The translator state at the start of any glLinkProgram (the previous pair reset it)
++			GLenum mode = glsl_sema_mode;
++			glsl_sema_mode = VGL_MODE_SHADER_PAIR;
++			glsl_is_first_shader = GL_TRUE;
++			vgl_memset(glsl_bindings_map.texcoord_used, GL_FALSE, sizeof(GLboolean) * MAX_CG_TEXCOORD_ID);
++			vgl_memset(glsl_bindings_map.color_used, GL_FALSE, sizeof(GLboolean) * MAX_CG_COLOR_ID);
++			compile_shader_pair(&vs, &fs, GL_FALSE);
++			glsl_sema_mode = mode;
++			if (!vs.prog || !fs.prog) {
++				r = -3;
++			} else if (!pair_cache_store(&vs, &fs, fname, &key)) {
++				r = -4;
++			} else {
++				precomp_known_add(&key);
++				r = 1;
++			}
++		}
++	}
++	precomp_release(&vs);
++	precomp_release(&fs);
++	return r;
++}
++
++int vglPrecompileEnd(void) {
++	if (!precomp_active) {
++		return 0;
++	}
++	precomp_out_flush();
++	free(precomp_out);
++	precomp_out = NULL;
++	precomp_out_cap = 0;
++	int ret = 0;
++	if (precomp_write_failed) {
++		// A torn tail would hide every later record (the game's appends too): trim it now
++		precomp_bundle_check(precomp_noindex_cb);
++		precomp_write_failed = GL_FALSE;
++		vgl_log("%s:%d %s: Shader pair bundle write failed, some pairs are missing.\n", __FILE__, __LINE__, __func__);
++		ret = -1;
++	}
++	vgl_fast_memcpy(&glsl_bindings_map, &precomp_saved_map, sizeof(binds_map));
++	glsl_is_first_shader = precomp_saved_first;
++	if (precomp_own_shark) {
++		shark_end(); // Frees through vglFree: before the heap range is forgotten
++		is_shark_online = GL_FALSE;
++		precomp_own_shark = GL_FALSE;
++	}
++	free(precomp_known);
++	precomp_known = NULL;
++	precomp_known_n = precomp_known_cap = 0;
++	if (precomp_own_heap) {
++		vgl_mem_external_forget();
++		precomp_own_heap = GL_FALSE;
++	}
++	precomp_active = GL_FALSE;
++	return ret;
++}
++#endif
+diff --git a/source/draw.c b/source/draw.c
+index 9ba3720..ff59fd7 100644
+--- a/source/draw.c
++++ b/source/draw.c
+@@ -174,6 +174,7 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, count)
+ 	}
+ #endif
++	VGL_OOM_SHORT_SKIP(GL_FALSE) // Warband port
+ 	SceGxmPrimitiveType gxm_p;
+ 	gl_primitive_to_gxm(mode, gxm_p, count);
+ 	scene_reset();
+@@ -233,6 +234,7 @@ void glMultiDrawArrays(GLenum mode, const GLint *first, const GLsizei *count, GL
+ 	}
+ #endif
+ 
++	VGL_OOM_SHORT_SKIP(GL_FALSE) // Warband port
+ 	scene_reset();
+ 	
+ 	GLint lowest = 0x7FFFFFFF;
+@@ -299,6 +301,7 @@ void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei prim
+ 		SET_GL_ERROR(GL_INVALID_OPERATION)
+ 	}
+ #endif
++	VGL_OOM_SHORT_SKIP(GL_FALSE) // Warband port
+ 	SceGxmPrimitiveType gxm_p;
+ 	gl_primitive_to_gxm(mode, gxm_p, count);
+ 	scene_reset();
+@@ -359,6 +362,7 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
+ 	}
+ #endif
+ 
++	VGL_OOM_SHORT_SKIP(GL_TRUE) // Warband port
+ 	SceGxmPrimitiveType gxm_p;
+ 	gl_primitive_to_gxm(mode, gxm_p, count);
+ 	scene_reset();
+@@ -431,6 +435,7 @@ void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLv
+ 	}
+ #endif
+ 
++	VGL_OOM_SHORT_SKIP(GL_TRUE) // Warband port
+ 	SceGxmPrimitiveType gxm_p;
+ 	gl_primitive_to_gxm(mode, gxm_p, count);
+ 	scene_reset();
+@@ -479,6 +484,7 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
+ 	}
+ #endif
+ 
++	VGL_OOM_SHORT_SKIP(GL_TRUE) // Warband port
+ 	SceGxmPrimitiveType gxm_p;
+ 	gl_primitive_to_gxm(mode, gxm_p, count);
+ 	scene_reset();
+@@ -525,6 +531,7 @@ void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsize
+ 	}
+ #endif
+ 
++	VGL_OOM_SHORT_SKIP(GL_TRUE) // Warband port
+ 	SceGxmPrimitiveType gxm_p;
+ 	gl_primitive_to_gxm(mode, gxm_p, count);
+ 	scene_reset();
+@@ -573,6 +580,7 @@ void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void
+ 	}
+ #endif
+ 
++	VGL_OOM_SHORT_SKIP(GL_TRUE) // Warband port
+ 	SceGxmPrimitiveType gxm_p;
+ 	gl_primitive_to_gxm(mode, gxm_p, count);
+ 	scene_reset();
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index fed8e34..75dd1f1 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -385,11 +385,11 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbu
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+ 	}
+ 
+-#ifndef SKIP_ERROR_HANDLING
++	// Warband binds FB 0 and then attaches a depth renderbuffer: never touch a NULL fb,
++	// even in builds that skip error handling.
+ 	if (!fb) {
+ 		SET_GL_ERROR(GL_INVALID_OPERATION)
+ 	}
+-#endif
+ 
+ 	// Discarding any previously bound hidden depth buffers
+ 	if (fb->depthbuffer_state & DEPTHBUFFER_READY) {
+@@ -516,10 +516,11 @@ inline void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum text
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+ 	}
+ 
+-#ifndef SKIP_ERROR_HANDLING
+-	if (!fb) {
++	if (!fb) { // even without error handling: never touch a NULL fb
+ 		SET_GL_ERROR(GL_INVALID_OPERATION)
+-	} else if (textarget != GL_TEXTURE_2D) {
++	}
++#ifndef SKIP_ERROR_HANDLING
++	if (textarget != GL_TEXTURE_2D) {
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, textarget)
+ 	} else if (tex_id >= TEXTURES_NUM) {
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, tex_id)
+@@ -1124,3 +1125,48 @@ void vglSetFramebufferStoreLoadMode(GLuint id, GLboolean store, GLboolean load)
+ 		}
+ 	}
+ }
++
++// Warband port: texture storage now, for the port's [perf]/[mem] lines (GL owner thread, between
++// frames). Every valid texture slot with storage is counted once (usable size of its block); rt is the
++// part an active framebuffer renders into (shared textures counted once); out is the part outside
++// vitaGL's pools (newlib or the port's lend). fb_depth: depth/stencil surfaces of active framebuffers.
++void vglAcctTextures(uint32_t *tex, uint32_t *rt, uint32_t *out, uint32_t *n_tex, uint32_t *n_rt, uint32_t *fb_depth) {
++	uint32_t t = 0, r = 0, o = 0, nt = 0, nr = 0, d = 0;
++	for (int i = 0; i < TEXTURES_NUM; i++) {
++		texture *x = &texture_slots[i];
++		if (x->status != TEX_VALID || !x->data || x->overridden) // overridden: not vitaGL's block
++			continue;
++		uint32_t b = (uint32_t)vgl_malloc_usable_size(x->data);
++		t += b;
++		nt++;
++		if ((unsigned)vgl_mem_get_type_by_addr(x->data) >= VGL_MEM_EXTERNAL)
++			o += b;
++	}
++	for (int i = 0; i < BUFFERS_NUM; i++) {
++		framebuffer *fb = &framebuffers[i];
++		if (!fb->active)
++			continue;
++		if (fb->depthbuffer_state & DEPTHBUFFER_READY) {
++			if (fb->depthbuffer.depthData)
++				d += (uint32_t)vgl_malloc_usable_size(fb->depthbuffer.depthData);
++			if (fb->depthbuffer.stencilData && fb->depthbuffer.stencilData != fb->depthbuffer.depthData)
++				d += (uint32_t)vgl_malloc_usable_size(fb->depthbuffer.stencilData);
++		}
++		texture *x = fb->tex;
++		if (!x || x->status != TEX_VALID || !x->data || x->overridden)
++			continue;
++		int seen = 0;
++		for (int j = 0; j < i && !seen; j++)
++			seen = framebuffers[j].active && framebuffers[j].tex == x;
++		if (seen)
++			continue;
++		r += (uint32_t)vgl_malloc_usable_size(x->data);
++		nr++;
++	}
++	*tex = t;
++	*rt = r;
++	*out = o;
++	*n_tex = nt;
++	*n_rt = nr;
++	*fb_depth = d;
++}
+diff --git a/source/gxm.c b/source/gxm.c
+index b6d2671..f845adf 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -358,6 +358,18 @@ GLboolean start_shader_compiler(void) {
+ 	return is_shark_online;
+ }
+ 
++// init_gxm's compiler setup; also used by vglPrecompileBegin (Warband port) so both compile alike
++GLboolean start_shader_compiler_logged(void) {
++	if (!start_shader_compiler()) {
++		return GL_FALSE;
++	}
++#if defined(HAVE_SHARK_LOG) || defined(LOG_ERRORS)
++	shark_install_log_cb(shark_log_cb);
++	shark_set_warnings_level(SHARK_WARN_HIGH);
++#endif
++	return GL_TRUE;
++}
++
+ void init_gxm(void) {
+ 	if (gxm_initialized) {
+ 		return;
+@@ -381,12 +393,7 @@ void init_gxm(void) {
+ #endif
+ 
+ 	// Initializing runtime shader compiler
+-	if (start_shader_compiler()) {
+-#if defined(HAVE_SHARK_LOG) || defined(LOG_ERRORS)
+-		shark_install_log_cb(shark_log_cb);
+-		shark_set_warnings_level(SHARK_WARN_HIGH);
+-#endif
+-	}
++	start_shader_compiler_logged();
+ 
+ #ifndef HAVE_SINGLE_THREADED_GC
+ 	// Initializing garbage collector
+@@ -724,6 +731,10 @@ void scene_reset(void) {
+ 				}
+ 			}
+ #endif
++			// Warband port: a texture the GPU renders into is in use this frame, so
++			// re-specifying or deleting it must not free its storage right away.
++			if (active_write_fb->tex)
++				active_write_fb->tex->last_frame = vgl_framecount;
+ #ifdef HAVE_SHARED_RENDERTARGETS
+ 			render_target *fbo_rt = (render_target *)active_write_fb->target;
+ #ifdef RECYCLE_RENDERTARGETS
+diff --git a/source/shared.h b/source/shared.h
+index 0f6a3d2..f504941 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -310,6 +310,7 @@ extern int NEW_DISPLAY_HEIGHT; // Requested new display height in pixels
+ #ifdef HAVE_SHADER_CACHE
+ #define SHADER_CACHE_MAGIC 5
+ extern char vgl_shader_cache_path[256];
++void vgl_shader_cache_setup_path(void); // Sets vgl_shader_cache_path and creates its folders
+ #endif
+ 
+ extern GLboolean prim_is_non_native; // Flag for when a primitive not supported natively by sceGxm is used
+@@ -685,6 +686,8 @@ typedef struct {
+ 	GLboolean scratch;
+ #endif
+ 	GLboolean mapped;
++	GLboolean oom_short; // Warband port: on vgl_oom_dummy with size > VGL_OOM_DUMMY_SIZE (draws skipped)
++	uint8_t acct; // Warband port: vgl_acct_vb slot + 1 its storage is counted in (0: none), padding byte
+ } vbo;
+ 
+ // VAO struct
+@@ -1240,6 +1243,7 @@ void init_display_depth_stencil_surfaces(void); // Creates depth and stencil sur
+ void start_shader_patcher(void); // Creates a shader patcher instance
+ void scene_reset(void); // Resets drawing scene if required
+ GLboolean start_shader_compiler(void); // Starts a shader compiler instance
++GLboolean start_shader_compiler_logged(void); // Same, plus the log callback and warnings level of init_gxm
+ 
+ /* framebuffers.c */
+ uint32_t get_alpha_channel_size(SceGxmColorFormat type); // Get alpha channel size in bits
+@@ -1271,6 +1275,13 @@ float *reserve_attrib_pool(uint8_t count);
+ void _vglDrawObjects_CustomShadersIMPL(); // vglDrawObjects implementation for rendering with custom shaders
+ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, uint32_t top_idx, uint32_t base_idx, GLboolean is_short); // glDrawElements implementation for rendering with custom shaders
+ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean instanced); // glDrawArrays implementation for rendering with custom shaders
++GLboolean vgl_draw_reads_oom_short(GLboolean indexed); // Warband port (custom_shaders.c)
++// Warband port: skip a draw that would read past the OOM stand-in (mem_utils.h)
++#define VGL_OOM_SHORT_SKIP(indexed) \
++	if (vgl_oom_short_live && vgl_oom_skip_draws && vgl_draw_reads_oom_short(indexed)) { \
++		vgl_oom_skipped_draws++; \
++		return; \
++	}
+ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *idx_buf, const GLint *first, const GLsizei *count, GLint lowest, GLsizei highest, GLsizei drawcount); // glMultiDrawArrays implementation for rendering with custom shaders
+ 
+ /* ffp.c */
+@@ -1336,6 +1347,9 @@ static inline __attribute__((always_inline)) uint32_t get_color_from_texture(Sce
+ 	switch (type) {
+ 	case SCE_GXM_TEXTURE_FORMAT_U8_R:
+ 		return SCE_GXM_COLOR_FORMAT_U8_R;
++	case SCE_GXM_TEXTURE_FORMAT_U8_R111: // Warband port: GL_ALPHA render target (shadow maps).
++		// Without this case it fell to default (0 = U8U8U8U8_ABGR): 4 B/px written into a 1 B/px buffer.
++		return SCE_GXM_COLOR_FORMAT_U8_R; // U8_R (same byte: the shadow shaders write all channels equal; Vita3K cannot render U8_A)
+ 	case SCE_GXM_TEXTURE_FORMAT_U8U8_GR:
+ 		return SCE_GXM_COLOR_FORMAT_U8U8_GR;
+ 	case SCE_GXM_TEXTURE_FORMAT_U8U8U8_BGR:
+diff --git a/source/textures.c b/source/textures.c
+index 37e36b1..825eb85 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -1007,6 +1007,13 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
+ 	}
+ #endif	
+ 
++	// Warband port: a texture on the texture stand-in (level 0 found no memory) has no storage of
++	// its own (data NULL, gxm_tex on the shared 8x8 zeroed block): nothing to update, and writing
++	// would go to address 0 (or into the shared block).
++	if (!tex->data) {
++		vgl_error = GL_OUT_OF_MEMORY;
++		return;
++	}
+ #ifdef HAVE_TEX_CACHE
+ 	restore_tex_cache(tex);
+ #endif
+@@ -1031,6 +1038,14 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
+ 			size = orig_h * VGL_ALIGN(orig_w, 8) * bpp;
+ 		}
+ 		void *texture_data = gpu_alloc_mapped_for_gpu(size);
++		if (!texture_data) {
++			// Warband port: no memory for the copy (it was a copy into NULL): the texture
++			// keeps its current content, this update is dropped.
++			vgl_oom_events++;
++			vgl_oom_texsub_drops++;
++			vgl_error = GL_OUT_OF_MEMORY;
++			return;
++		}
+ 		vgl_fast_memcpy(texture_data, tex->data, size);
+ 		gpu_free_texture_data(tex);
+ 		sceGxmTextureSetData(&tex->gxm_tex, texture_data);
+@@ -2094,6 +2109,16 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalFormat, G
+ 	_glCompressedTexImage2D(tex, target, level, internalFormat, width, height, border, imageSize, data);
+ }
+ 
++// Warband port (menutex.c): the frame a draw last sampled this texture (vgl_framecount),
++// OBJ_NOT_USED if none since its last upload. GL thread only, like the draws that set it.
++uint32_t vglTexLastFrame(GLuint tex_id) {
++#ifndef TEXTURES_SPEEDHACK
++	if (tex_id && tex_id < TEXTURES_NUM)
++		return texture_slots[tex_id].last_frame;
++#endif
++	return OBJ_NOT_USED;
++}
++
+ void glCompressedTextureImage2D(GLuint tex_id, GLint level, GLenum internalFormat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data) {
+ 	THREAD_SAFE()
+ 
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 1e83d34..172414c 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -52,6 +52,48 @@ uint8_t use_vram_for_usse = GL_FALSE;
+ // Newlib mempool usage setting
+ GLboolean use_extra_mem = GL_TRUE;
+ 
++// Warband port: allocations vitaGL could not serve and handled without crashing
++volatile uint32_t vgl_oom_events;
++
++// Warband port: a failed allocation forces glFinish + a garbage collector drain, which stalls
++// the CPU until the GPU is idle. With the pools exhausted (R5 world map after two custom battles:
++// ~480 failures in 170 s, about one per frame) every failure paid that stall and the game ran at
++// 15-20 fps. At most one forced drain per frame; after a drain that did not help, requests at least
++// as large skip the drain for the next VGL_DRAIN_HOLD frames and fail at once (the callers handle
++// NULL: buffers fall back to the port's spill or the zeroed stand-in, textures keep what they have).
++// A frame also ends after VGL_DRAIN_GAP_US: the frame counter stands still while a mission loads
++// (the whole load runs inside one game frame, no swap), and there the old drain-per-failure must
++// not shrink to one drain for the whole load (the previous scene's deleted objects are freed by it).
++#define VGL_DRAIN_HOLD 4
++#define VGL_DRAIN_GAP_US 100000
++volatile uint32_t vgl_drain_runs, vgl_drain_skips;
++static uint32_t vgl_drain_frame = 0xFFFFFFFF, vgl_drain_us, vgl_drain_fail_frame, vgl_drain_fail_us;
++static size_t vgl_drain_fail_size;
++static int vgl_drain_fail_held(uint32_t now) {
++	return vgl_framecount - vgl_drain_fail_frame < VGL_DRAIN_HOLD && now - vgl_drain_fail_us < VGL_DRAIN_HOLD * VGL_DRAIN_GAP_US;
++}
++static int vgl_drain_allowed(size_t size) {
++	uint32_t now = sceKernelGetProcessTimeLow();
++	if ((vgl_drain_frame == vgl_framecount && now - vgl_drain_us < VGL_DRAIN_GAP_US) ||
++		(vgl_drain_fail_size && size >= vgl_drain_fail_size && vgl_drain_fail_held(now))) {
++		vgl_drain_skips++;
++		return 0;
++	}
++	vgl_drain_runs++;
++	vgl_drain_frame = vgl_framecount;
++	vgl_drain_us = now;
++	return 1;
++}
++static void vgl_drain_result(size_t size, void *res) {
++	if (res) {
++		vgl_drain_fail_size = 0;
++	} else if (!vgl_drain_fail_size || size < vgl_drain_fail_size || !vgl_drain_fail_held(vgl_drain_us)) {
++		vgl_drain_fail_size = size;
++		vgl_drain_fail_frame = vgl_framecount;
++		vgl_drain_fail_us = vgl_drain_us;
++	}
++}
++
+ static inline __attribute__((always_inline)) uint64_t morton_1(uint64_t x) {
+ 	x = x & 0x5555555555555555;
+ 	x = (x | (x >> 1)) & 0x3333333333333333;
+@@ -93,6 +135,21 @@ void dxt_compress(uint8_t *dst, uint8_t *src, int w, int h, int isdxt5) {
+ 	}
+ }
+ 
++// Warband port: the newlib fallback. The port may refuse it (inside missions newlib is the engine's
++// heap and must keep its floor) or serve the request from its own memory first (vgl_extern_gate_cb,
++// mem_utils.h). Without the callback, or with vgl_extern_exempt set, vitaGL behaves as before.
++static void *vgl_alloc_external(size_t alignment, size_t size, int for_gpu) {
++	void *res = NULL;
++	if (vgl_extern_gate_cb && !vgl_extern_exempt && !vgl_extern_gate_cb(alignment, size, for_gpu, &res))
++		return res;
++	res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
++	if (res) {
++		vgl_acct_ext_n++;
++		vgl_acct_ext_bytes += size;
++	}
++	return res;
++}
++
+ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_cpu_inner(size_t alignment, size_t size) {
+ 	void *res;
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
+@@ -100,7 +157,7 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
+ 	if (use_extra_mem) {
+-		res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
++		res = vgl_alloc_external(alignment, size, 0);
+ 	}
+ 	return res;
+ }
+@@ -112,7 +169,7 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
+ 	if (use_extra_mem) {
+-		res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
++		res = vgl_alloc_external(alignment, size, 1);
+ 	}
+ 	return res;
+ }
+@@ -170,6 +227,9 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
+ 	}
+ #endif
+ 
++	if (!vgl_drain_allowed(size)) // Warband port: no second stall in this frame
++		return NULL;
++
+ 	// Attempt to force garbage collector in order to try to free some mem in an unsafe way
+ #ifdef LOG_ERRORS
+ 	vgl_log("%s:%d gpu_alloc_mapped_aligned_for_cpu failed with a requested size of %u bytes, attempting to forcefully free required memory.\n", __FILE__, __LINE__, size);
+@@ -182,6 +242,7 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
+ 	drain_garbage_collector();
+ #endif
+ 	res = gpu_alloc_mapped_aligned_for_cpu_inner(alignment, size);
++	vgl_drain_result(size, res);
+ 
+ #ifdef LOG_ERRORS
+ 	if (!res) {
+@@ -206,23 +267,27 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
+ 	}
+ #endif
+ 
++	if (!vgl_drain_allowed(size)) // Warband port: no second stall in this frame
++		return NULL;
++
+ 	// Attempt to force garbage collector in order to try to free some mem in an unsafe way
+ #ifdef LOG_ERRORS
+ 	vgl_log("%s:%d gpu_alloc_mapped_aligned_for_gpu failed with a requested size of %u bytes, attempting to forcefully free required memory.\n", __FILE__, __LINE__, size);
+ #endif
+-	
++
+ 	// Draining garbage collector and attempting to allocate the memory again
+ 	if (is_gxm_state_safe) {
+ 		glFinish();
+ #ifndef HAVE_GC_ON_FINISH
+ 		// glFinish already calls drain_garbage_collector internally with HAVE_GC_ON_FINISH
+ 		drain_garbage_collector();
+-#endif		
++#endif
+ 	} else {
+-		sceGxmFinish(gxm_context); 
++		sceGxmFinish(gxm_context);
+ 		drain_garbage_collector();
+ 	}
+ 	res = gpu_alloc_mapped_aligned_for_gpu_inner(alignment, size);
++	vgl_drain_result(size, res);
+ 
+ #ifdef LOG_ERRORS
+ 	if (!res) {
+@@ -246,6 +311,8 @@ void *gpu_vertex_usse_alloc_mapped(size_t size, unsigned int *usse_offset) {
+ 
+ 	// Mapping memblock into sceGxm as vertex USSE memory
+ 	sceGxmMapVertexUsseMemory(addr, size, usse_offset);
++	if (addr)
++		vgl_acct_usse += (int32_t)vgl_malloc_usable_size(addr); // Warband port
+ 
+ 	// Returning memblock starting address
+ 	return addr;
+@@ -254,6 +321,8 @@ void *gpu_vertex_usse_alloc_mapped(size_t size, unsigned int *usse_offset) {
+ void gpu_vertex_usse_free_mapped(void *addr) {
+ 	// Unmapping memblock from sceGxm as vertex USSE memory
+ 	sceGxmUnmapVertexUsseMemory(addr);
++	if (addr)
++		vgl_acct_usse -= (int32_t)vgl_malloc_usable_size(addr); // Warband port
+ 
+ 	// Deallocating memblock
+ 	vgl_free(addr);
+@@ -270,6 +339,8 @@ void *gpu_fragment_usse_alloc_mapped(size_t size, unsigned int *usse_offset) {
+ 
+ 	// Mapping memblock into sceGxm as fragment USSE memory
+ 	sceGxmMapFragmentUsseMemory(addr, size, usse_offset);
++	if (addr)
++		vgl_acct_usse += (int32_t)vgl_malloc_usable_size(addr); // Warband port
+ 
+ 	// Returning memblock starting address
+ 	return addr;
+@@ -278,6 +349,8 @@ void *gpu_fragment_usse_alloc_mapped(size_t size, unsigned int *usse_offset) {
+ void gpu_fragment_usse_free_mapped(void *addr) {
+ 	// Unmapping memblock from sceGxm as fragment USSE memory
+ 	sceGxmUnmapFragmentUsseMemory(addr);
++	if (addr)
++		vgl_acct_usse -= (int32_t)vgl_malloc_usable_size(addr); // Warband port
+ 
+ 	// Deallocating memblock
+ 	vgl_free(addr);
+@@ -599,7 +672,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC5_GR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
++					if (aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048 && w >= 4 && h >= 4) { // Warband port: w / 4 == 0 below 4 texels
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -617,7 +690,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 					SwizzleTexDataETC1((uint8_t *)mip_data, (uint8_t *)data, 0, 0, ALIGNBLOCK(w, 4), ALIGNBLOCK(h, 4), ALIGNBLOCK(w, 4), ALIGNBLOCK(MIN(aligned_width, aligned_height), 4));
+ 					break;
+ 				case SCE_GXM_TEXTURE_FORMAT_PVRTII2BPP_ABGR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (aligned_width == w && aligned_height == h && h <= 2048 && w >= 8 && h >= 4) { // Warband port: w / 8 == 0 below 8 texels
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -632,7 +705,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 					}
+ 					break;
+ 				default:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (aligned_width == w && aligned_height == h && h <= 2048 && w >= 4 && h >= 4) { // Warband port: w / 4 == 0 below 4 texels
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -670,9 +743,16 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed) {
+ 	// If there's already a texture in passed texture object we first dealloc it
+ 	if (tex->status == TEX_VALID && !mip_level) {
++		sceGxmTransferFinish(); // Warband port: see realloc below
+ 		gpu_free_texture_data(tex);
+ 	}
+ 
++	// Warband port: level 0 got no storage (out of GPU memory, see the end). The sizes in
++	// gxm_tex are not this texture's and vgl_realloc(NULL) is a plain malloc of that size: the
++	// level would be written past a small newlib block. Drop it.
++	if (mip_level && !tex->data)
++		return;
++
+ 	// Calculating swizzled compressed texture size on memory
+ 	if (!image_size) {
+ 		image_size = gpu_get_compressed_mip_size(mip_level, w, h, format);
+@@ -707,10 +787,21 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 		if (mip_count >= mip_level) {
+ 			texture_data = tex->data;
+ 		} else {
++			// Warband port: earlier mips may still be landing via an async
++			// sceGxmTransferCopy; realloc frees the old block at once and the
++			// transfer would then write into freed heap memory.
++			sceGxmTransferFinish();
+ 			texture_data = vgl_realloc(tex->data, tex_size);
+ 			if (!texture_data) {
+ 				// Reallocation in the same mspace failed, try manually.
+ 				texture_data = gpu_alloc_mapped_for_gpu(tex_size);
++				if (!texture_data) {
++					// Warband port: out of GPU memory. Keep the mips already there (vgl_realloc
++					// leaves tex->data alone on failure) instead of copying into NULL.
++					vgl_oom_events++;
++					vgl_error = GL_OUT_OF_MEMORY;
++					return;
++				}
+ 				const int old_data_size = gpu_get_compressed_mipchain_size(mip_count, aligned_max_width, aligned_max_height, format);
+ 				vgl_memcpy(texture_data, tex->data, old_data_size);
+ 				gpu_free_texture_data(tex);
+@@ -746,7 +837,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC5_GR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
++					if (aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048 && w >= 4 && h >= 4) { // Warband port: w / 4 == 0 below 4 texels
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -764,7 +855,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 					SwizzleTexDataETC1((uint8_t *)mip_data, (uint8_t *)data, 0, 0, ALIGNBLOCK(w, 4), ALIGNBLOCK(h, 4), ALIGNBLOCK(w, 4), ALIGNBLOCK(MIN(aligned_width, aligned_height), 4));
+ 					break;
+ 				case SCE_GXM_TEXTURE_FORMAT_PVRTII2BPP_ABGR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (aligned_width == w && aligned_height == h && h <= 2048 && w >= 8 && h >= 4) { // Warband port: w / 8 == 0 below 8 texels
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -779,7 +870,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 					}
+ 					break;
+ 				default:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (aligned_width == w && aligned_height == h && h <= 2048 && w >= 4 && h >= 4) { // Warband port: w / 4 == 0 below 4 texels
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -811,10 +902,33 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ #ifdef HAVE_TEX_CACHE
+ 		mark_as_cacheable(tex)
+ #endif
++	} else if (!mip_level) {
++		// Warband port: level-0 storage not found. Shader draws bind gxm_tex whatever the
++		// status, and a reused slot's gxm_tex still points at freed memory: point it at the zeroed
++		// stand-in (8x8, one level; black / transparent). data stays NULL, so the levels that
++		// follow are dropped (see the guard above) and nothing is ever freed for it.
++		vgl_oom_events++;
++		vgl_error = GL_OUT_OF_MEMORY;
++		tex->data = NULL;
++		tex->palette_data = NULL;
++		tex->mip_count = 1;
++		if (vgl_oom_dummy) {
++			// Warband port: in the stand-in's last 16 KB. Such a texture can become a render target
++			// (tableau RT whose level 0 failed): its 8x8 colour surface is written there, which buffers
++			// on the stand-in read only when they are over 240 KB (over 256 KB they are oom_short, skipped).
++			vglInitSwizzledTexture(&tex->gxm_tex, (uint8_t *)vgl_oom_dummy + VGL_OOM_DUMMY_SIZE - 16 * 1024, format, 8, 8, 1);
++			tex->status = TEX_VALID;
++		} else {
++			tex->status = TEX_UNINITIALIZED;
++		}
+ 	}
+ }
+ 
+ void gpu_alloc_mipmaps(int level, texture *tex) {
++	// Warband port: no storage (level 0 found no memory): nothing to copy mips from
++	if (!tex->data)
++		return;
++
+ 	// Getting current mipmap count in passed texture
+ 	int count = tex->mip_count - 1;
+ 
+@@ -861,10 +975,18 @@ void gpu_alloc_mipmaps(int level, texture *tex) {
+ 		SceGxmTransferFormat fmt = tex_format_to_transfer(format);
+ 
+ 		// Reallocating texture with full mipchain size
++		if (count <= 0)
++			sceGxmTransferFinish(); // Warband port: pending transfers into tex->data
+ 		void *texture_data = count <= 0 ? vgl_realloc(tex->data, size) : tex->data;
+ 		if (count <= 0 && !texture_data) {
+ 			// Reallocation in the same mspace failed, try manually.
+ 			texture_data = gpu_alloc_mapped_for_gpu(size);
++			if (!texture_data) {
++				// Warband port: out of GPU memory, the texture stays without mipmaps.
++				vgl_oom_events++;
++				vgl_error = GL_OUT_OF_MEMORY;
++				return;
++			}
+ 			vgl_memcpy(texture_data, tex->data, VGL_ALIGN(orig_w, 8) * orig_h * bpp);
+ 			gpu_free_texture_data(tex);
+ 		}
+diff --git a/source/utils/gpu_utils.h b/source/utils/gpu_utils.h
+index 8abf57b..eb90518 100644
+--- a/source/utils/gpu_utils.h
++++ b/source/utils/gpu_utils.h
+@@ -26,6 +26,7 @@
+ 
+ #include "debug_utils.h"
+ #include "mem_utils.h"
++extern SceGxmContext *gxm_context; // Warband port: used by gpu_free_texture_data
+ 
+ uint8_t *vgl_reserve_data_pool(uint32_t size);
+ extern uint32_t vgl_framecount; // Current frame number since application started
+@@ -180,23 +181,33 @@ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture
+ 		}
+ #endif
+ #ifndef TEXTURES_SPEEDHACK
+-		if (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {
++		// Warband port: OBJ_NOT_USED also covers textures only rendered into,
++		// so those go through the garbage collector too; a full list waits for the GPU.
++		if (tex->last_frame != OBJ_NOT_USED && vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {
+ 			vgl_free(tex->data);
+ 		} else
+ #endif
+-		{
++		if (frame_elem_purge_idx < FRAME_PURGE_LIST_SIZE) {
+ 			mark_as_dirty(tex->data);
++		} else {
++			sceGxmFinish(gxm_context);
++			vgl_free(tex->data);
+ 		}
+ 		tex->data = NULL;
+ 	}
+ 	if (tex->palette_data != NULL) {
+ #ifndef TEXTURES_SPEEDHACK
+-		if (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {
++		// Warband port: OBJ_NOT_USED also covers textures only rendered into,
++		// so those go through the garbage collector too; a full list waits for the GPU.
++		if (tex->last_frame != OBJ_NOT_USED && vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {
+ 			vgl_free(tex->palette_data);
+ 		} else
+ #endif
+-		{
++		if (frame_elem_purge_idx < FRAME_PURGE_LIST_SIZE) {
+ 			mark_as_dirty(tex->palette_data);
++		} else {
++			sceGxmFinish(gxm_context);
++			vgl_free(tex->palette_data);
+ 		}
+ 		tex->palette_data = NULL;
+ 	}
+diff --git a/source/utils/gxm_utils.c b/source/utils/gxm_utils.c
+index b667a6f..185c2c9 100644
+--- a/source/utils/gxm_utils.c
++++ b/source/utils/gxm_utils.c
+@@ -250,8 +250,11 @@ void vglSetupUniformCircularPool() {
+ 	}
+ }
+ 
++uint32_t vgl_stat_unif_bytes = 0; // Bytes reserved from the uniform pool so far (warband: [glt] line)
++
+ void *vglReserveUniformCircularPoolBuffer(uint32_t size) {
+ 	void *r;
++	vgl_stat_unif_bytes += size;
+ 	if (unif_idx + size >= UNIFORM_CIRCULAR_POOL_SIZE) {
+ #ifndef SKIP_ERROR_HANDLING
+ 		static uint32_t last_frame_swap = 0;
+diff --git a/source/utils/mem_utils.c b/source/utils/mem_utils.c
+index 89ef20a..f83808f 100644
+--- a/source/utils/mem_utils.c
++++ b/source/utils/mem_utils.c
+@@ -23,6 +23,34 @@
+ 
+ #include "../shared.h"
+ 
++// Warband port: sceClibMspace has no lock and the game calls vitaGL from
++// several threads (loader + renderer), so serialise every mspace call.
++static SceKernelLwMutexWork vgl_ms_mtx;
++__attribute__((constructor)) static void vgl_ms_init(void) {
++	sceKernelCreateLwMutex(&vgl_ms_mtx, "vgl_mspace", 2, 0, NULL);
++}
++#define VGL_MS_WRAP(ret, name, args, call) \
++	static inline ret vgl_ms_##name args { \
++		sceKernelLockLwMutex(&vgl_ms_mtx, 1, NULL); \
++		ret r = call; \
++		sceKernelUnlockLwMutex(&vgl_ms_mtx, 1); \
++		return r; }
++VGL_MS_WRAP(void *, Malloc, (void *m, size_t sz), sceClibMspaceMalloc(m, sz))
++VGL_MS_WRAP(void *, Calloc, (void *m, size_t n, size_t sz), sceClibMspaceCalloc(m, n, sz))
++VGL_MS_WRAP(void *, Memalign, (void *m, size_t a, size_t sz), sceClibMspaceMemalign(m, a, sz))
++VGL_MS_WRAP(void *, Realloc, (void *m, void *p, size_t sz), sceClibMspaceRealloc(m, p, sz))
++VGL_MS_WRAP(size_t, MallocUsableSize, (void *p), sceClibMspaceMallocUsableSize(p))
++static inline void vgl_ms_Free(void *m, void *p) {
++	sceKernelLockLwMutex(&vgl_ms_mtx, 1, NULL);
++	sceClibMspaceFree(m, p);
++	sceKernelUnlockLwMutex(&vgl_ms_mtx, 1);
++}
++static inline void vgl_ms_MallocStats(void *m, SceClibMspaceStats *st) {
++	sceKernelLockLwMutex(&vgl_ms_mtx, 1, NULL);
++	sceClibMspaceMallocStats(m, st);
++	sceKernelUnlockLwMutex(&vgl_ms_mtx, 1);
++}
++
+ GLboolean has_cached_mem = GL_FALSE; // Flag for whether to use cached memory for mempools or not
+ 
+ #ifndef HAVE_CUSTOM_HEAP
+@@ -542,6 +570,13 @@ void vgl_mem_init(size_t size_ram, size_t size_cdram, size_t size_phycont, size_
+ #endif
+ 
+ 	// Mapping newlib heap into sceGxm
++	vgl_mem_external_detect();
++	sceGxmMapMemory(mempool_addr[VGL_MEM_EXTERNAL], mempool_size[VGL_MEM_EXTERNAL], SCE_GXM_MEMORY_ATTRIB_RW);
++}
++
++// Records the newlib heap block as VGL_MEM_EXTERNAL (no sceGxm mapping), so vgl_free/vgl_realloc
++// recognise malloc'd pointers. vgl_mem_init, and vglPrecompileBegin (Warband port) before vglInit.
++void vgl_mem_external_detect(void) {
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 	void *dummy = __real_malloc(1);
+ 	__real_free(dummy);
+@@ -549,18 +584,27 @@ void vgl_mem_init(size_t size_ram, size_t size_cdram, size_t size_phycont, size_
+ 	void *dummy = malloc(1);
+ 	free(dummy);
+ #endif
+-	
+ 
+ 	SceKernelMemBlockInfo info;
+ 	info.size = sizeof(SceKernelMemBlockInfo);
+ 	sceKernelGetMemBlockInfoByAddr(dummy, &info);
+-	sceGxmMapMemory(info.mappedBase, info.mappedSize, SCE_GXM_MEMORY_ATTRIB_RW);
+ 
+ 	mempool_size[VGL_MEM_EXTERNAL] = info.mappedSize;
+ 	mempool_addr[VGL_MEM_EXTERNAL] = info.mappedBase;
+ 	mempool_end[VGL_MEM_EXTERNAL] = (void *)((uintptr_t)mempool_addr[VGL_MEM_EXTERNAL] + mempool_size[VGL_MEM_EXTERNAL]);
+ }
+ 
++int vgl_mem_external_known(void) {
++	return mempool_addr[VGL_MEM_EXTERNAL] != NULL;
++}
++
++// Undoes vgl_mem_external_detect (vglPrecompileEnd), leaving the state vglInit expects
++void vgl_mem_external_forget(void) {
++	mempool_size[VGL_MEM_EXTERNAL] = 0;
++	mempool_addr[VGL_MEM_EXTERNAL] = NULL;
++	mempool_end[VGL_MEM_EXTERNAL] = NULL;
++}
++
+ #ifndef PHYCONT_ON_DEMAND
+ void vgl_mem_provide_phycont(size_t size_phycont) {
+ 	if (mempool_size[VGL_MEM_PHYCONT]) {
+@@ -618,7 +662,10 @@ vglMemType vgl_mem_get_type_by_addr(void *addr) {
+ #ifdef PHYCONT_ON_DEMAND
+ 	return VGL_MEM_PHYCONT;
+ #else
+-	return -1;
++	// Warband port: "in no pool" is VGL_MEM_ALL. It was -1, but vglMemType is a 1-byte
++	// unsigned enum on arm-vita-eabi (short enums), so -1 came back as 255: the callers'
++	// "(int)type < 0" tests were folded to false and mempool_mspace[255] was read past the array.
++	return VGL_MEM_ALL;
+ #endif
+ }
+ 
+@@ -652,7 +699,7 @@ size_t vgl_mem_get_free_space(vglMemType type) {
+ #else
+ 	} else if (mempool_size[type]) {
+ 		SceClibMspaceStats stats;
+-		sceClibMspaceMallocStats(mempool_mspace[type], &stats);
++		vgl_ms_MallocStats(mempool_mspace[type], &stats);
+ 		return stats.capacity - stats.current_in_use;
+ 	} else {
+ 		return 0;
+@@ -674,6 +721,9 @@ size_t vgl_mem_get_total_space(vglMemType type) {
+ 
+ size_t vgl_malloc_usable_size(void *ptr) {
+ 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
++	if ((unsigned)type >= VGL_MEM_ALL) { // Warband port: not in a pool: the port's buffer storage (or unknown)
++		return vgl_ext_size_cb ? vgl_ext_size_cb(ptr) : 0;
++	}
+ 	if (type == VGL_MEM_EXTERNAL) {
+ 		return malloc_usable_size(ptr);
+ 	}
+@@ -690,16 +740,41 @@ size_t vgl_malloc_usable_size(void *ptr) {
+ 	tm_block_t *block = *hdr;
+ 	return block->size - MIN_FREE_BLOCK_SIZE;
+ #else
+-	return sceClibMspaceMallocUsableSize(ptr);
++	return vgl_ms_MallocUsableSize(ptr);
+ #endif
+ }
+ 
++void *vgl_oom_dummy; // Warband port: zeroed stand-in for buffers vitaGL had no memory for, never freed
++void *(*vgl_ext_alloc_cb)(size_t size, int for_gpu); // Warband port, see mem_utils.h
++int (*vgl_ext_free_cb)(void *ptr);
++size_t (*vgl_ext_size_cb)(void *ptr); // Warband port
++volatile uint32_t vgl_ext_free_calls; // Warband port: vgl_free calls for addresses outside every pool
++volatile uint32_t vgl_oom_short_live, vgl_oom_short_total, vgl_oom_skipped_draws; // Warband port, see mem_utils.h
++volatile uint32_t vgl_oom_subdata_drops, vgl_oom_map_inplace, vgl_oom_texsub_drops; // Warband port, see mem_utils.h
++int vgl_oom_skip_draws = 1;
++void (*vgl_oom_short_cb)(const void *buf, uint32_t size, int on);
++int (*vgl_buf_squeeze_cb)(size_t size, int for_gpu);
++volatile int32_t vgl_acct_vb[4]; // Warband port, see mem_utils.h
++volatile uint32_t vgl_acct_vb_n[2];
++volatile int32_t vgl_acct_usse;
++volatile uint32_t vgl_acct_ext_n, vgl_acct_ext_bytes;
++volatile uint32_t vgl_standin_binds[2];
++volatile int vgl_in_bufferdata;
++int (*vgl_extern_gate_cb)(size_t alignment, size_t size, int for_gpu, void **out);
++int vgl_extern_exempt;
++
+ void vgl_free(void *ptr) {
+-	if (!ptr) {
++	if (!ptr || ptr == vgl_oom_dummy) {
+ 		return;
+ 	}
+ 
+ 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
++	if ((unsigned)type >= VGL_MEM_ALL) { // Warband port: not in a pool: the port's buffer storage (or nothing to free)
++		vgl_ext_free_calls++;
++		if (vgl_ext_free_cb)
++			vgl_ext_free_cb(ptr);
++		return;
++	}
+ 	if (type == VGL_MEM_EXTERNAL)
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		__real_free(ptr);
+@@ -719,7 +794,7 @@ void vgl_free(void *ptr) {
+ 	}
+ #else
+ 	else if (mempool_mspace[type]) {
+-		sceClibMspaceFree(mempool_mspace[type], ptr);
++		vgl_ms_Free(mempool_mspace[type], ptr);
+ 	}
+ #endif
+ }
+@@ -742,7 +817,7 @@ void *vgl_malloc(size_t size, vglMemType type) {
+ 	}
+ #else
+ 	else if (mempool_mspace[type]) {
+-		return sceClibMspaceMalloc(mempool_mspace[type], size);
++		return vgl_ms_Malloc(mempool_mspace[type], size);
+ 	}
+ #endif
+ 	return NULL;
+@@ -774,7 +849,7 @@ void *vgl_calloc(size_t num, size_t size, vglMemType type) {
+ 	}
+ #else
+ 	else if (mempool_mspace[type]) {
+-		return sceClibMspaceCalloc(mempool_mspace[type], num, size);
++		return vgl_ms_Calloc(mempool_mspace[type], num, size);
+ 	}
+ #endif
+ 	return NULL;
+@@ -798,7 +873,7 @@ void *vgl_memalign(size_t alignment, size_t size, vglMemType type) {
+ 	}
+ #else
+ 	else if (mempool_mspace[type]) {
+-		return sceClibMspaceMemalign(mempool_mspace[type], alignment, size);
++		return vgl_ms_Memalign(mempool_mspace[type], alignment, size);
+ 	}
+ #endif
+ 	return NULL;
+@@ -813,6 +888,8 @@ void *vgl_realloc(void *ptr, size_t size) {
+ #endif
+ 	}
+ 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
++	if ((unsigned)type >= VGL_MEM_ALL) // Warband port: the port's buffer storage is never resized (callers handle NULL)
++		return NULL;
+ 	if (type == VGL_MEM_EXTERNAL) {
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		return __real_realloc(ptr, size);
+@@ -835,7 +912,7 @@ void *vgl_realloc(void *ptr, size_t size) {
+ 	}
+ #endif
+ #ifndef HAVE_CUSTOM_HEAP
+-	return sceClibMspaceRealloc(mempool_mspace[type], ptr, size);
++	return vgl_ms_Realloc(mempool_mspace[type], ptr, size);
+ #else
+ 	return heap_realloc(type, ptr, size);
+ #endif
+diff --git a/source/utils/mem_utils.h b/source/utils/mem_utils.h
+index e120738..a845281 100644
+--- a/source/utils/mem_utils.h
++++ b/source/utils/mem_utils.h
+@@ -37,6 +37,59 @@
+ 
+ extern vglMemType VGL_MEM_MAIN; // Flag for VRAM usage for allocations
+ 
++// Warband port: out-of-memory handling
++#define VGL_OOM_DUMMY_SIZE (256 * 1024)
++extern void *vgl_oom_dummy; // zeroed stand-in for a buffer vitaGL had no memory for (vgl_free ignores it)
++extern volatile uint32_t vgl_oom_events; // allocations that failed and were handled without a crash
++// Warband port: buffer storage outside vitaGL's pools, from the port (GPU-mapped, uncached).
++// ext_alloc: NULL if the port says no. ext_free: 1 if the block was the port's (then it is freed).
++extern void *(*vgl_ext_alloc_cb)(size_t size, int for_gpu);
++extern int (*vgl_ext_free_cb)(void *ptr);
++// Warband port: vgl_mem_get_type_by_addr returns VGL_MEM_ALL for an address in no pool (was -1,
++// which a 1-byte unsigned enum turned into 255). ext_size: usable size of a port block (vgl_malloc_usable_size).
++// vgl_ext_free_calls: vgl_free calls for addresses in no pool (all go to vgl_ext_free_cb).
++extern size_t (*vgl_ext_size_cb)(void *ptr);
++extern volatile uint32_t vgl_ext_free_calls;
++// Warband port: out-of-memory guards on the paths that copy a buffer/texture the GPU may still
++// be reading into a new block: when the new block cannot be had, SubData and TexSubImage
++// drop the update (GL_OUT_OF_MEMORY) and Map maps the current block in place (no NULL to the engine).
++extern volatile uint32_t vgl_oom_subdata_drops, vgl_oom_map_inplace, vgl_oom_texsub_drops;
++extern volatile uint32_t vgl_drain_runs, vgl_drain_skips; // gpu_utils.c forced drains run / skipped
++// Warband port: a buffer on the stand-in that is larger than it (oom_short) would make the GPU
++// read past the 256 KB block (an 839 KB buffer, 2 fps, possible GPU fault). Draws that read
++// such a VBO/IBO are skipped (draw.c). vgl_oom_short_live: buffers flagged now; _total: ever flagged;
++// vgl_oom_skipped_draws: draws skipped. vgl_oom_skip_draws: 0 = draw them anyway (port: nooomskip).
++// vgl_oom_short_cb: the port's log, once when a buffer is flagged (on 1) and once when it leaves the
++// stand-in or is deleted (on 0); GL thread.
++extern volatile uint32_t vgl_oom_short_live, vgl_oom_short_total, vgl_oom_skipped_draws;
++extern int vgl_oom_skip_draws;
++extern void (*vgl_oom_short_cb)(const void *buf, uint32_t size, int on);
++// Warband port (test builds only): the port may refuse a buffer request before vitaGL's own pools
++// are tried (vgl_squeeze); a refused request goes on to vgl_ext_alloc_cb and then the stand-in.
++extern int (*vgl_buf_squeeze_cb)(size_t size, int for_gpu);
++// Warband port: measurement and the port's control of the newlib fallback.
++// vgl_acct_vb: live bytes of buffer storage (vbo size): [0] static in vitaGL pools, [1] dynamic in pools,
++// [2] static outside the pools (newlib EXTERNAL or the port's lend), [3] dynamic outside. vgl_acct_vb_n:
++// buffer storage handed out (static, dynamic; cumulative). vgl_acct_usse: live USSE bytes.
++// vgl_acct_ext_n/_bytes: newlib (VGL_MEM_EXTERNAL) blocks handed out by gpu_alloc_mapped_aligned_*
++// (cumulative). vgl_standin_binds: buffers pointed at vgl_oom_dummy (every size; [0] all, [1] static).
++// vgl_in_bufferdata: 1 while glNamedBufferData looks for storage (the port's lend attributes requests).
++// vgl_extern_gate_cb: asked before the newlib fallback of gpu_alloc_mapped_aligned_*; returns 1 to let
++// vitaGL take newlib as before, 0 to skip it (then *out is the result: a port block or NULL).
++// vgl_extern_exempt: set around allocations that must keep the old fallback (temp pool overflow).
++extern volatile int32_t vgl_acct_vb[4];
++extern volatile uint32_t vgl_acct_vb_n[2];
++extern volatile int32_t vgl_acct_usse;
++extern volatile uint32_t vgl_acct_ext_n, vgl_acct_ext_bytes;
++extern volatile uint32_t vgl_standin_binds[2];
++extern volatile int vgl_in_bufferdata;
++extern int (*vgl_extern_gate_cb)(size_t alignment, size_t size, int for_gpu, void **out);
++extern int vgl_extern_exempt;
++// Warband port: texture storage now (GL owner thread): bytes of valid textures (tex), of those the
++// ones an active framebuffer renders into (rt, a subset of tex), outside vitaGL's pools (out, subset),
++// counts; fb_depth: depth/stencil surfaces of active framebuffers.
++void vglAcctTextures(uint32_t *tex, uint32_t *rt, uint32_t *out, uint32_t *n_tex, uint32_t *n_rt, uint32_t *fb_depth);
++
+ // Support for older vitasdk versions for CI based on ancient builds
+ #ifndef SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_CDIALOG_NC_RW
+ #define SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_CDIALOG_NC_RW 0x0CA08060
+@@ -98,6 +151,9 @@ void __mark_rt_as_dirty(render_target *rt);
+ #endif
+ 
+ void vgl_mem_init(size_t size_ram, size_t size_cdram, size_t size_phycont, size_t size_cdlg);
++void vgl_mem_external_detect(void); // newlib heap range only (also before vglInit)
++int vgl_mem_external_known(void);
++void vgl_mem_external_forget(void);
+ void vgl_mem_term(void);
+ size_t vgl_mem_get_free_space(vglMemType type);
+ size_t vgl_mem_get_total_space(vglMemType type);
+diff --git a/source/vgl.c b/source/vgl.c
+index a00f689..7813eb4 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -28,6 +28,24 @@ static GLboolean vgl_inited = GL_FALSE;
+ 
+ #ifdef HAVE_SHADER_CACHE
+ static char shader_cache_root[128] = {};
++
++// Sets vgl_shader_cache_path and creates its folders; vglInit* and vglPrecompileBegin (Warband port)
++void vgl_shader_cache_setup_path(void) {
++	char fname[256];
++	if (!shader_cache_root[0]) {
++		char titleid[12];
++		sceAppMgrAppParamGetString(0, 12, titleid, 256);
++		sprintf(shader_cache_root, "ux0:data/shader_cache/%s", titleid);
++	}
++	sceIoMkdir(shader_cache_root, 0777);
++	sprintf(vgl_shader_cache_path, "%s/v%d", shader_cache_root, SHADER_CACHE_MAGIC);
++	if (!sceIoMkdir(vgl_shader_cache_path, 0777)) {
++		int fname_len = sprintf(fname, "%s/v", vgl_shader_cache_path);
++		sceIoMkdir(fname, 0777);
++		fname[fname_len - 1] = 'f';
++		sceIoMkdir(fname, 0777);
++	}
++}
+ #endif
+ 
+ #ifdef HAVE_PROFILING
+@@ -159,10 +177,13 @@ static uint8_t *circular_data_pool_limit;
+ uint32_t circular_data_pool_size = CIRCULAR_POOL_SIZE_DEF;
+ uint8_t *vgl_reserve_data_pool(uint32_t size) {
+ #ifndef CIRCULAR_POOL_SPEEDHACK
+-	uint8_t *res = circular_data_pool_ptr[vgl_circular_idx];
+-	circular_data_pool_ptr[vgl_circular_idx] += size;
++	// Warband port: 16-byte aligned, RAW128 (DXT5) transfer sources must be on real hardware.
++	uint8_t *res = (uint8_t *)(((uintptr_t)circular_data_pool_ptr[vgl_circular_idx] + 15) & ~(uintptr_t)15);
++	circular_data_pool_ptr[vgl_circular_idx] = res + size;
+ 	if (circular_data_pool_ptr[vgl_circular_idx] > circular_data_pool_limit[vgl_circular_idx]) {
++		vgl_extern_exempt++; // Warband port: per-draw data keeps the newlib fallback (callers expect memory)
+ 		res = (uint8_t *)gpu_alloc_mapped_for_cpu(size);
++		vgl_extern_exempt--;
+ #ifdef LOG_ERRORS
+ 		if (!res) {
+ 			vgl_log("%s:%d gpu_alloc_mapped_for_cpu failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
+@@ -227,17 +248,7 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ 	sprintf(fname, "ux0:data/shader_cache/v%d/f", FFP_SHADER_CACHE_MAGIC);
+ 	sceIoMkdir(fname, 0777);
+ #ifdef HAVE_SHADER_CACHE
+-	if (!shader_cache_root[0]) {
+-		sprintf(shader_cache_root, "ux0:data/shader_cache/%s", titleid);
+-	}
+-	sceIoMkdir(shader_cache_root, 0777);
+-	sprintf(vgl_shader_cache_path, "%s/v%d", shader_cache_root, SHADER_CACHE_MAGIC);
+-	if (!sceIoMkdir(vgl_shader_cache_path, 0777)) {
+-		int fname_len = sprintf(fname, "%s/v", vgl_shader_cache_path);
+-		sceIoMkdir(fname, 0777);
+-		fname[fname_len - 1] = 'f';
+-		sceIoMkdir(fname, 0777);
+-	}
++	vgl_shader_cache_setup_path();
+ #endif
+ 	// Check if framebuffer size is valid
+ 	GLboolean res_fallback = GL_FALSE;
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index 332d7f4..0bf8e37 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1291,6 +1291,16 @@ void vglSetShaderAssociationPath(const char *path);
+ // Overloads the shader cache path when HAVE_SHADER_CACHE=1 is used. Must be called before vglInit*. Default value: ux0:data/shader_cache.
+ void vglSetShaderCachePath(const char *path);
+ 
++// Warband port (HAVE_SHADER_CACHE=1, VGL_MODE_POSTPONED): fill the shader pair cache ahead of time, also before vglInit*.
++// Call vglSetShaderCachePath first, as the app does. Begin starts the compiler (0 ok, <0 no cache or no compiler);
++// each pair call stores what a later glShaderSource(vs), glShaderSource(fs), glLinkProgram of the same sources loads:
++// 1 compiled and stored, 0 already cached, <0 failed. End restores the state vglInit* expects. One thread, no other GL use meanwhile.
++// vglPrecompileTag: the cache tag of the current settings (0: no pair cache), changes when cached entries become stale.
++uint64_t vglPrecompileTag(void);
++int vglPrecompileBegin(void);
++int vglPrecompileShaderPair(const char *vsrc, int vlen, const char *fsrc, int flen);
++int vglPrecompileEnd(void); // -1: a bundle write failed (some pairs missing, run it again)
++
+ // Overloads the default vitaGL boot splashscreen with a custom one. Not compatible with NO_SPLASHSCREEN=1.
+ void vglSetupCustomSplashscreen(vglSplashCallback init_callback, vglSplashCallback term_callback, vglSplashCallback main_callback, GLboolean clear_screen);
+ 

@@ -1,0 +1,67 @@
+# Build output
+build*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.a
+*.elf
+*.self
+*.velf
+eboot.bin
+*.vpk
+*.log
+lib/libc_bridge/out/
+
+# vitaGL: clone it here and apply patches/vitagl.patch (README.md)
+lib/vitagl/
+
+# Generated per build, never committed (they are made from your own game files)
+install_meta/
+livearea_game/
+
+# Game data: never in this repository
+*.apk
+*.obb
+*.so
+libMBExpMobile.so
+libfmodex.so
+main/
+patch/
+Modules/
+vtex/
+vtex_out/
+vsnd/
+vmus/
+vglyph/
+texpack/
+hgpack/
+sndpack/
+*.pak
+*.bin
+*.dds
+*.brf
+*.gxp
+*.suprx
+*.skprx
+
+# Dumps and device logs
+psp2core*
+coredump
+dump/
+log.txt
+
+# Editors, OS, Python
+.idea/
+.vscode/
+.DS_Store
+__pycache__/
+*.pyc
+
+# Local configs
+.env
+*.local
+CMakeUserPresets.json
+.claude/
+*.swp
+*~
