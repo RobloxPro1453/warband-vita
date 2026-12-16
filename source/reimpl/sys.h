@@ -31,11 +31,13 @@ int clock_getres_soloader(clockid_t clock_id, struct timespec * res);
 
 int __system_property_get_soloader(const char *name, char *value);
 
-void assert2(const char *f, int l, const char *func, const char *msg);
+void assert2(const char *f, int l, const char *func, const char *msg) __attribute__((noreturn));
 
 void syscall(int c);
 
-void __stack_chk_fail_soloader();
+void __stack_chk_fail_soloader(void) __attribute__((noreturn));
+
+int isinf_soloader(double x);
 
 void abort_soloader();
 

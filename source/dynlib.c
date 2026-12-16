@@ -361,7 +361,7 @@ so_default_dynlib default_dynlib[] = {
         { "__google_potentially_blocking_region_begin", (uintptr_t)&ret0 },
         { "__google_potentially_blocking_region_end", (uintptr_t)&ret0 },
         { "__gxx_personality_v0", (uintptr_t)&__gxx_personality_v0 },
-        { "__isinf", (uintptr_t)&ret0 },
+        { "__isinf", (uintptr_t)&isinf_soloader },
         { "__page_size", (uintptr_t)&__page_size },
         { "__sF", (uintptr_t)&__sF_fake },
         { "__srget", (uintptr_t)&__srget },
@@ -369,7 +369,7 @@ so_default_dynlib default_dynlib[] = {
         { "__stack_chk_guard", (uintptr_t)&__stack_chk_guard },
         { "__swbuf", (uintptr_t)&__swbuf },
         { "__system_property_get", (uintptr_t)&__system_property_get_soloader },
-        { "__assert2", (uintptr_t)&ret0 }, // TODO: stub/impl
+        { "__assert2", (uintptr_t)&assert2 },
         { "dl_unwind_find_exidx", (uintptr_t)&__gnu_Unwind_Find_exidx },
 
 
@@ -643,7 +643,7 @@ so_default_dynlib default_dynlib[] = {
         { "ftruncate", (uintptr_t)&ftruncate },
         { "getcwd", (uintptr_t)&getcwd },
         { "lseek", (uintptr_t)&lseek_warband }, /* virtual fds (OBB) */
-        { "lseek64", (uintptr_t)&ret0 }, // TODO: implement or stub with warning
+        { "lseek64", (uintptr_t)&lseek64_warband },
         { "lstat", (uintptr_t)&lstat_soloader },
         { "mkdir", (uintptr_t)&mkdir_soloader },
 #ifndef NDK_PORT

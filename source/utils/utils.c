@@ -116,8 +116,8 @@ bool file_load(const char * path, uint8_t ** buffer, size_t * size) {
     *buffer = malloc(*size);
 
     if (!*buffer) {
-        l_error("file_load: Unable to allocate %d bytes of memory to load "
-                "the specified source file \"%s\".", path);
+        l_error("file_load: Unable to allocate %zu bytes of memory to load "
+                "the specified source file \"%s\".", *size, path);
     #ifdef USE_SCELIBC_IO
         sceLibcBridge_fclose(f);
     #else

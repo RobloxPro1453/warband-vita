@@ -136,6 +136,7 @@ int close_soloader(int fd);
 ssize_t read_warband(int fd, void *buf, size_t n);
 int close_warband(int fd);
 off_t lseek_warband(int fd, off_t off, int whence);
+long long lseek64_warband(int fd, long long off, int whence);
 FILE *fdopen_warband(int fd, const char *mode);
 
 int fclose_soloader(FILE *f);

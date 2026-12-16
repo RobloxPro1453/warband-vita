@@ -1368,6 +1368,14 @@ int close_warband(int fd) {
 #endif
 }
 off_t lseek_warband(int fd, off_t off, int whence) { return vio_lseek(fd, off, whence); }
+long long lseek64_warband(int fd, long long off, int whence) {
+    /* newlib's off_t is 32-bit on the Vita; reject offsets the underlying seek cannot represent. */
+    if (off < (-2147483647LL - 1) || off > 2147483647LL) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    return (long long)lseek_warband(fd, (off_t)off, whence);
+}
 FILE *fdopen_warband(int fd, const char *mode) {
     if (vio_is_vfd(fd))
         return vio_fdopen(fd, mode);

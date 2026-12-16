@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/rtc.h>
+#include <math.h>
 #include <stdlib.h>
 
 #include "utils/utils.h"
@@ -89,20 +90,28 @@ int sigaction(int signum, const struct sigaction * act, struct sigaction * oldac
 
 int __system_property_get_soloader(const char *name, char *value) {
     l_warn("__system_property_get(%s, %p): not implemented", name, value);
+    if (!value)
+        return 0;
     strncpy(value, "psvita", 7);
-    return 7;
+    return 6;
 }
 
-void assert2(const char* f, int l, const char* func, const char* msg) {
+__attribute__((noreturn)) void assert2(const char* f, int l, const char* func, const char* msg) {
     l_fatal("[%s:%i][%s] Assertion failed: %s", f, l, func, msg);
+    abort();
+}
+
+int isinf_soloader(double x) {
+    return isinf(x) ? 1 : 0;
 }
 
 void syscall(int c) {
     l_warn("syscall(%i): not implemented", c);
 }
 
-void __stack_chk_fail_soloader() {
+__attribute__((noreturn)) void __stack_chk_fail_soloader() {
     l_fatal("Stack collapsed at address %p", __builtin_return_address(0));
+    abort();
 }
 
 int savefast_wait(const char *why, uint32_t max_ms); /* savefast.c */
