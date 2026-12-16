@@ -163,6 +163,7 @@ static uint32_t pk_us_last[P_N], pk_n_last[P_N];
     }
 #endif
 
+#ifndef WARBAND_RELEASE
 /* Trigger::tick: [gth2] probe; the calls from Game::tick's loop over the module triggers
  * (triggers.txt, return 0x32ae40) are timed on every frame for the [hitch] line ("trig") */
 static uintptr_t gtrig_ret;
@@ -198,18 +199,22 @@ static uint64_t h_P_TRIG(W12P) {
     }
     return r_;
 }
+static int hz_strig_depth, hz_run_depth;
+#endif
 /* [hitch]: Simple_trigger_list::tick and Statement_block::run_aux are timed on every frame
  * (outermost call only; both nest), for hitch.c. The [gth2] sums stay 1-of-4-frame samples.
  * strigspread.c sees every Simple_trigger_list::tick and every run_aux called from it. */
-static int hz_strig_depth, hz_run_depth;
 static uint64_t (*o_P_STRIG)(W12P);
 static uint64_t h_P_STRIG(W12P) {
+#ifndef WARBAND_RELEASE
     pk_n[P_STRIG]++;
     uint32_t t0_ = NOW();
     hz_strig_depth++;
+#endif
     int ss_ = ss_tick_enter((uint8_t *)a0, (int)a1, (uintptr_t)__builtin_return_address(0));
     uint64_t r_ = o_P_STRIG(W12A);
     ss_tick_leave(ss_);
+#ifndef WARBAND_RELEASE
     hz_strig_depth--;
     uint32_t d_ = NOW() - t0_;
     if (pg_sample)
@@ -218,6 +223,7 @@ static uint64_t h_P_STRIG(W12P) {
         hz_us[HZ_STRIG] += d_;
         hz_n[HZ_STRIG]++;
     }
+#endif
     return r_;
 }
 static uint64_t (*o_P_RUNAUX)(W12P);
@@ -226,7 +232,9 @@ static uint64_t h_P_RUNAUX(W12P) {
     /* a due simple trigger over the frame's budget is deferred (its stamp already restored) */
     if (ra_ == ss_ret_runaux && ss_ret_runaux && !ss_run_ok((uint8_t *)a0))
         return 0;
+#ifndef WARBAND_RELEASE
     pk_n[P_RUNAUX]++;
+#endif
     /* slow simple trigger profile (strigspread.c) */
     int sp_ = sp_on ? sp_enter((uint8_t *)a0, ra_) : 0;
     uint64_t r_;
@@ -240,6 +248,7 @@ static uint64_t h_P_RUNAUX(W12P) {
             return (uint32_t)nr_;
         }
     }
+#ifndef WARBAND_RELEASE
     if (hz_run_depth)
         r_ = o_P_RUNAUX(W12A);
     else {
@@ -250,6 +259,9 @@ static uint64_t h_P_RUNAUX(W12P) {
         hz_us[HZ_SCRIPT] += NOW() - t0_;
         hz_n[HZ_SCRIPT]++;
     }
+#else
+    r_ = o_P_RUNAUX(W12A); /* release: no [hitch] line, no script timing */
+#endif
     if (ns_ == 2)
         nscr_post((int)(uint32_t)r_);
     if (sp_)
@@ -264,6 +276,8 @@ PROBE_T(P_MOBJ)
 static void ske_after_tick2(uint8_t *ag);
 static uintptr_t tick2_ret;
 static uint64_t (*o_P_TICK2)(W12P);
+#ifndef WARBAND_RELEASE
+/* The release build has no skelearly (dev_file) and no [gth2] probe: the hook is not installed. */
 static uint64_t h_P_TICK2(W12P) {
     pk_n[P_TICK2]++;
     uint64_t r;
@@ -278,6 +292,7 @@ static uint64_t h_P_TICK2(W12P) {
         ske_after_tick2((uint8_t *)a0);
     return r;
 }
+#endif
 PROBE_T(P_TCHAN)
 PROBE_T(P_GROUPS)
 PROBE_T(P_COUNTS)
@@ -332,6 +347,13 @@ void pg2_count_mmr(void) {
  * only when the corner/face part is queued for the worker); the time here is the game thread's. */
 int pg3_m2m(uint8_t *t, const uint8_t *src, const float *f);
 static uint64_t (*o_P_M2M)(W12P);
+#ifdef WARBAND_RELEASE
+static uint64_t h_P_M2M(W12P) {
+    if (!pg3_m2m((uint8_t *)a0, (const uint8_t *)a1, (const float *)a2))
+        return o_P_M2M(W12A);
+    return 0;
+}
+#else
 static uint64_t h_P_M2M(W12P) {
     int in = pg_in_sk;
     pk_n[P_M2M]++;
@@ -352,7 +374,7 @@ static uint64_t h_P_M2M(W12P) {
         pk_us[P_M2M_SK] += d;
     return r;
 }
-/* rglRenderer::add_mesh_to_render */
+/* rglRenderer::add_mesh_to_render ([gth4] count only) */
 static uint64_t (*o_P_ADDMESH)(W4P);
 static uint64_t h_P_ADDMESH(W4P) {
     pk_n[P_ADDMESH]++;
@@ -388,6 +410,7 @@ static uint64_t h_P_SKRENDER(W4P) {
     pg_in_sk--;
     return r;
 }
+#endif
 
 /* ---- rglSkeleton::setup_frames_dynamic: from rglSkeleton::tick or on demand ---------------- */
 static void (*sfd_o)(uint8_t *skel);
@@ -399,6 +422,7 @@ static void sfd_h(uint8_t *skel) {
     if (sk_active)
         sk_barrier(skel, 0);
     pal_bones_changed();
+#ifndef WARBAND_RELEASE
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) - so_mod.text_base;
     int id = lr == 0x209838 ? P_SFD_T : P_SFD_O;
     pk_n[id]++;
@@ -409,6 +433,9 @@ static void sfd_h(uint8_t *skel) {
     uint32_t t0 = NOW();
     sfd_o(skel);
     pk_us[id] += NOW() - t0;
+#else
+    sfd_o(skel);
+#endif
 }
 
 /* ---- rglSkeleton::freeze (writes bone frames; Agent::tick2 / end_rag_doll) ------------------ */
@@ -426,6 +453,7 @@ static void tac_h(uint8_t *skel, const float *dt) {
     if (sk_active)
         sk_barrier(skel, 0);
     pal_bones_changed();
+#ifndef WARBAND_RELEASE
     pk_n[P_TAC]++;
     if (!pg_sample) {
         tac_o(skel, dt);
@@ -434,6 +462,9 @@ static void tac_h(uint8_t *skel, const float *dt) {
     uint32_t t0 = NOW();
     tac_o(skel, dt);
     pk_us[P_TAC] += NOW() - t0;
+#else
+    tac_o(skel, dt);
+#endif
 }
 
 /* ---- rglSkeleton::deform_mesh_Imp(skeleton, mesh): GPU (matrices only) or CPU skinning -------- */
@@ -448,15 +479,19 @@ static void def_h(uint8_t *skel, uint8_t *mesh) {
     const uint8_t *mat = *(uint8_t **)(mesh + 0x134);
     const uint8_t *sh = mat ? *(uint8_t **)(mat + 0x14c) : 0;
     int gpu = sh && *(const int32_t *)(sh + 0xa0) < 0;
+#ifndef WARBAND_RELEASE
     int id = gpu ? P_DEF_GPU : P_DEF_CPU;
     pk_n[id]++;
     uint32_t t0 = pg_sample ? NOW() : 0;
+#endif
     if (!(gpu && pal_active && pal_on && pal_try(skel, mesh)))
         def_o(skel, mesh);
+#ifndef WARBAND_RELEASE
     if (pg_sample)
         pk_us[id] += NOW() - t0;
     if (!gpu)
         def_corners += (*(uint32_t *)(mesh + 0x158) - *(uint32_t *)(mesh + 0x154)) / 72;
+#endif
 }
 
 /* ---- rglRenderer::render_all (GL thread): duration, lag after display, game phase ------------- */
@@ -1134,9 +1169,12 @@ static int pal_try(uint8_t *s, uint8_t *mesh) {
 /* rglScene::render: probe, and the palette job around the mission scene's call */
 static uint64_t (*o_P_SRENDER)(W12P);
 static uint64_t h_P_SRENDER(W12P) {
+#ifndef WARBAND_RELEASE
     pk_n[P_SRENDER]++;
+#endif
     int mine = pal_begin((uint8_t *)a0);
     uint64_t r;
+#ifndef WARBAND_RELEASE
     if (!pg_sample) {
         r = o_P_SRENDER(W12A);
     } else {
@@ -1144,6 +1182,9 @@ static uint64_t h_P_SRENDER(W12P) {
         r = o_P_SRENDER(W12A);
         pk_us[P_SRENDER] += NOW() - t0;
     }
+#else
+    r = o_P_SRENDER(W12A);
+#endif
     if (mine)
         pal_end();
     return r;
@@ -1924,6 +1965,7 @@ static void skt_h(uint8_t *s, uint8_t *ent, uint32_t dt, void *fr) {
         }
     }
     pal_bones_changed();
+#ifndef WARBAND_RELEASE
     pk_n[P_SKTICK]++;
     skt_bones += *(int *)s;
     skt_ch += *(int *)(s + 0x4c);
@@ -1938,6 +1980,9 @@ static void skt_h(uint8_t *s, uint8_t *ent, uint32_t dt, void *fr) {
     uint32_t t0 = NOW();
     skt_o(s, ent, dt, fr);
     pk_us[P_SKTICK] += NOW() - t0;
+#else
+    skt_o(s, ent, dt, fr);
+#endif
 }
 
 /* ---- barriers: rglScene::do_remove(scene, id) and rglSkeleton::~rglSkeleton (D2) ------------ */
@@ -2170,7 +2215,9 @@ void perfgame2_patch(void) {
     replot_on = !dev_file(DATA_PATH "noreplot");
     skmt_on = !dev_file(DATA_PATH "noskelmt"); /* on by default */
     /* Mission::tick */
+#ifndef WARBAND_RELEASE /* measurement only ([gth2] probe, [hitch] trig): not in release */
     HP(0xadec4, P_TRIG, 0xE92D4BF0, 0xED2D8B02);    /* Trigger::tick */
+#endif
     HP(0x1aab3c, P_STRIG, 0xE92D4FF0, 0xED2D8B06);  /* Simple_trigger_list::tick */
     HP(0x1ad754, P_RUNAUX, 0xE92D4FF0, 0xE24DDFE9); /* Statement_block::run_aux */
 #ifndef WARBAND_RELEASE /* measurement-only probes ([gth2]-[gth4]), not in release */
@@ -2178,7 +2225,9 @@ void perfgame2_patch(void) {
     HP(0xfa740, P_CLSN, 0xE92D4FF0, 0xED2D8B10);    /* Mission::check_attack_clsn */
     HP(0x121890, P_MOBJ, 0xE92D4BF0, 0xED2D8B06);   /* Mission_object::tick */
 #endif
+#ifndef WARBAND_RELEASE /* measurement only (skelearly is off in release) */
     HP(0x9b918, P_TICK2, 0xE92D4FF0, 0xE24DD054);   /* Agent::tick2 */
+#endif
 #ifndef WARBAND_RELEASE /* measurement-only probes ([gth2]-[gth4]), not in release */
     HP(0x9bff0, P_TCHAN, 0xE92D4FF0, 0xED2D8B10);   /* Agent::tick_action_channels */
     HP(0x10eae0, P_GROUPS, 0xE92D4FF0, 0xED2D8B10); /* Mission::update_agent_groups */
@@ -2227,7 +2276,9 @@ void perfgame2_patch(void) {
 #ifndef WARBAND_RELEASE /* measurement-only probes ([gth2]-[gth4]), not in release */
     HP(0x203db8, P_SERENDER, 0xE92D4070, 0xE1A04000); /* rglStrategic_entity::render */
 #endif
+#ifndef WARBAND_RELEASE /* measurement only ([gth4] in-skeleton counts) */
     HP(0x1d85f0, P_SKRENDER, 0xE92D4FF0, 0xE24DD08C); /* rglSkeleton::render */
+#endif
     HOOKA(0x20a438, def_h, def_o, 0xE92D4FF0, 0xED2D8B10); /* rglSkeleton::deform_mesh_Imp */
     HP(0x1df0a4, P_M2M, 0xE92D4FF0, 0xED2D8B08);      /* rglMesh::render_mesh_to_mesh */
 #ifndef WARBAND_RELEASE /* measurement-only probes ([gth2]-[gth4]), not in release */
@@ -2235,7 +2286,9 @@ void perfgame2_patch(void) {
     HP(0x20539c, P_BSM, 0xE92D4FF0, 0xED2D8B10);      /* rglStrategic_entity::build_shadow_mesh */
     HP(0x204cc8, P_QUADS, 0xE92D4FF0, 0xED2D8B10);    /* rglStrategic_entity::get_shadow_quads */
 #endif
+#ifndef WARBAND_RELEASE /* measurement only ([gth4] count) */
     HP(0x1f08ac, P_ADDMESH, 0xE92D4FF0, 0xE24DD014);  /* rglRenderer::add_mesh_to_render */
+#endif
 #ifndef WARBAND_RELEASE /* measurement-only probes ([gth2]-[gth4]), not in release */
     HP(0x202588, P_ENCL, 0xE92D48F0, 0xED2D8B10);     /* rglFrustum::encloses_bounding_box */
 #endif
@@ -2279,10 +2332,12 @@ void perfgame2_patch(void) {
     if (skmt_on && (!strat_vptr || !skt_o || !sfd_o || !tac_o))
         skmt_on = 0;
 
-    /* Trigger::tick probe, simple trigger spreading (strigspread.c), native scripts (nativescr.c) */
+    /* Trigger::tick probe (test builds), simple trigger spreading (strigspread.c), native scripts (nativescr.c) */
+#ifndef WARBAND_RELEASE
     gtrig_ret = so_mod.text_base + 0x32ae40; /* Game::tick: bl Trigger::tick at 0x32ae3c */
     if (*(uint32_t *)(gtrig_ret - 4) != 0xEBF60C20)
         gtrig_ret = 0;
+#endif
     ss_init(o_P_STRIG && o_P_RUNAUX);
     nscr_init(o_P_RUNAUX != NULL);
     /* skeleton evaluation overlapped with the scene tick (skelasync, skelearly) */

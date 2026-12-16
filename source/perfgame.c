@@ -82,21 +82,33 @@ static uint32_t r3d_hook(uint8_t *self) {
     app = self;
     pg_game_frames++;
     shadowauto_frame();
+#ifndef WARBAND_RELEASE
     /* perfgame2.c probes time 1 of 4 frames */
     int smp = (++r3d_frame_no & 3) == 0;
     pg_sample = smp;
     if (smp)
         pg_sampled++;
+#endif
     int lp_t = lp_enter(LPB_R3D); /* [loadprof]: game frames inside the load window */
+#ifndef WARBAND_RELEASE
     T0();
+#endif
     uint32_t r = r3d_orig(self);
+#ifndef WARBAND_RELEASE
     uint32_t fr_us_ = sceKernelGetProcessTimeLow() - t0_;
+#endif
     lp_leave(lp_t);
     loadprof_frame(); /* closes the setup's frame part, prints the block when due */
+#ifndef WARBAND_RELEASE
     g_us[G_FRAME] += fr_us_;
     g_n[G_FRAME]++;
+#endif
     pg_phase = 0;
+#ifndef WARBAND_RELEASE
     hitch_frame(fr_us_); /* [hitch] */
+#else
+    hitch_frame(0);      /* release: no [hitch] line, only the game frame counter */
+#endif
     memgov_frame();      /* relief, rescue re-arm, canaries (memgov.c) */
     savefast_frame();    /* a failed background save posts the engine's error line */
     return r;
@@ -139,7 +151,9 @@ static uint64_t timer_hook(int cmd) {
     if (lr != 0xcbd70)
         return timer_orig(cmd);
     pg_phase = 2;
+#ifndef WARBAND_RELEASE
     T0();
+#endif
     if (!lim_frame_seen) {
         lim_frame_seen = 1;
         lim_frames++;
@@ -165,7 +179,9 @@ static uint64_t timer_hook(int cmd) {
         }
     }
     uint64_t r = timer_orig(cmd);
+#ifndef WARBAND_RELEASE
     T1(G_LIM);
+#endif
     pg_phase = 0;
     return r;
 }
@@ -187,7 +203,9 @@ static uint64_t mtick_hook(uint32_t a0, uint32_t a1, uint32_t a2) {
     }
     pg_phase = 3;
     shadowauto_tick((uint8_t *)a0);
+#ifndef WARBAND_RELEASE
     T0();
+#endif
     pg2_mtick_begin((uint8_t *)a0);
     uint64_t r = mtick_orig(a0, a1, a2);
     pg2_mtick_end();
@@ -196,7 +214,9 @@ static uint64_t mtick_hook(uint32_t a0, uint32_t a1, uint32_t a2) {
         while (sceKernelGetProcessTimeLow() - s0 < 3000)
             ;
     }
+#ifndef WARBAND_RELEASE
     T1(G_MTICK);
+#endif
     pg_phase = 0;
     lp_leave(lp_t);
     return r;
@@ -204,17 +224,25 @@ static uint64_t mtick_hook(uint32_t a0, uint32_t a1, uint32_t a2) {
 static uint64_t (*atick_orig)(uint32_t, uint32_t);
 static uint64_t atick_hook(uint32_t a0, uint32_t a1) {
     pg_agent_dt_bits = a1; /* Agent::tick(float dt), the dt the scene tick gets too */
+#ifndef WARBAND_RELEASE
     T0();
+#endif
     uint64_t r = atick_orig(a0, a1);
+#ifndef WARBAND_RELEASE
     T1(G_AGENT);
+#endif
     return r;
 }
 static uint64_t (*ai_orig)(uint32_t, uint32_t);
 static uint64_t ai_hook(uint32_t a0, uint32_t a1) {
     uint32_t lo = *(volatile uint32_t *)((uint8_t *)a0 + 0x5c0); /* think timer start */
+#ifndef WARBAND_RELEASE
     T0();
+#endif
     uint64_t r = ai_orig(a0, a1);
+#ifndef WARBAND_RELEASE
     T1(G_AI);
+#endif
     pg2_ai_after((uint8_t *)a0, lo);
     return r;
 }
@@ -232,7 +260,9 @@ static uint64_t dyn_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uin
 static uint64_t (*stick_orig)(uint32_t, uint32_t);
 static uint64_t stick_hook(uint32_t a0, uint32_t a1) {
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) - so_mod.text_base;
+#ifndef WARBAND_RELEASE
     T0();
+#endif
     if (lr != 0xe5a84) { /* not the mission scene: tableaus, map, face/character windows */
         int map = lr == 0x32b6f0; /* the world map scene, Game::tick 0x32b6ec */
         if (map)
@@ -240,13 +270,17 @@ static uint64_t stick_hook(uint32_t a0, uint32_t a1) {
         uint64_t r = stick_orig(a0, a1);
         if (map)
             pg2_mapscene_post();
+#ifndef WARBAND_RELEASE
         pg2_add(1, sceKernelGetProcessTimeLow() - t0_);
+#endif
         return r;
     }
     pg2_scene_pre((uint8_t *)a0, a1);
     uint64_t r = stick_orig(a0, a1);
     pg2_scene_post();
+#ifndef WARBAND_RELEASE
     T1(G_SCENE);
+#endif
     return r;
 }
 static uint64_t (*disp_orig)(uint32_t);
@@ -255,16 +289,24 @@ static uint64_t disp_hook(uint32_t a0) {
     pg3_morph_frame();
     pg_phase = 4;
     int lp_t = lp_enter(LPB_DISPLAY); /* [loadprof] */
+#ifndef WARBAND_RELEASE
     T0();
+#endif
     uint64_t r = disp_orig(a0);
+#ifndef WARBAND_RELEASE
     T1(G_DISP);
+#endif
     lp_leave(lp_t);
+#ifndef WARBAND_RELEASE
     pg_disp_end = sceKernelGetProcessTimeLow();
+#endif
     pg_phase = 0;
     return r;
 }
 
-/* ---- rglMeta_mesh::render: LOD histogram ------------------------------------------------- */
+#ifndef WARBAND_RELEASE
+/* ---- rglMeta_mesh::render: LOD histogram and the far options' camera ----------------------- */
+/* Release has no [gth] line and attfar/attsmall stay off (file_int), so the hook is not installed. */
 static volatile uint32_t lodh[5], lod_capable; /* capable: meta mesh has >= 4 levels (a .lod3) */
 static uint32_t lodh_last[5], lod_capable_last;
 static uint64_t (*mmr_orig)(uint8_t *, uint32_t, uint32_t);
@@ -286,8 +328,10 @@ static uint64_t mmr_hook(uint8_t *mm, uint32_t ctx, uint32_t frame) {
     pg2_add(0, sceKernelGetProcessTimeLow() - t0);
     return r;
 }
+#endif
 
 /* ---- usleep (dynlib.c import for the engine and FMOD) ------------------------------------- */
+#ifndef WARBAND_RELEASE
 #define US_SITES 4
 static volatile uint32_t us_long_n;
 static uint32_t us_long_last;
@@ -300,6 +344,7 @@ static void tag_of(char *out, uintptr_t lr) {
     else
         sceClibSnprintf(out, 12, "x%x", (unsigned)lr);
 }
+#endif
 extern volatile uint32_t pg3_trylock_retries; /* perfgame3.c [gth6] */
 /* directx_calls (vector<directx_thread_call>: begin, end, cap; 0x27859f0), the queue
  * wait_directx_operations waits on (GOT+0xe3c at 0xcb14c, empty = begin == end at 0xcb18c). */
@@ -307,6 +352,7 @@ static volatile uintptr_t *dx_calls;
 volatile uint32_t dxw_n, dxw_us, dxw_max_us, dxw_obb_skipped;
 extern volatile int port_boot_done; /* bootload.c */
 int usleep_warband(unsigned int us) {
+#ifndef WARBAND_RELEASE
     if (us == 1000 && (uintptr_t)__builtin_return_address(0) == so_mod.text_base + 0x1ec6ec)
         pg3_trylock_retries++; /* render_all's trylock loop (GL thread waiting for the game's lists) */
     if (us >= 50000) {
@@ -322,6 +368,7 @@ int usleep_warband(unsigned int us) {
             }
         }
     }
+#endif
     /* boot cuts (bootcuts.c): wait_directx_operations' 100 ms queue polls, Run's OBB sleep */
     if (us == 100000 && so_mod.text_base) {
         uintptr_t lr = (uintptr_t)__builtin_return_address(0) - so_mod.text_base;
@@ -391,8 +438,10 @@ void perfgame_patch(void) {
 #endif
     HOOK("_ZN8rglScene4tickEf", stick_hook, stick_orig, 0xE92D4FF0, 0xE24DD00C);
     HOOK("_ZN17rglWindow_manager7displayEv", disp_hook, disp_orig, 0xE92D4FF0, 0xED2D8B0E);
+#ifndef WARBAND_RELEASE /* measurement only: [gth] LOD histogram, attfar/attsmall counts and camera */
     HOOK("_ZN12rglMeta_mesh6renderEP17rglRender_contextRK15rglMatrix_frame", mmr_hook, mmr_orig, 0xE92D48F0,
          0xE24DD040);
+#endif
 #ifdef WARBAND_RELEASE
     if (failed)
         sceClibPrintf("[perfgame] %d engine hooks failed\n", failed);
