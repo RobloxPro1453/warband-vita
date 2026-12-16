@@ -21,15 +21,19 @@ void glCompressedTexImage2D_warband(GLenum target, GLint level, GLenum internalf
 void glShaderSource_soloader(GLuint handle, GLsizei count, const GLchar *const *string, const GLint *length);
 void glTexImage2D_warband(GLenum target, GLint level, GLint internalFormat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *data);
 
+#ifndef WARBAND_RELEASE
 void gl_mt_note_shader_source(GLuint sh, GLsizei count, const GLchar *const *str, const GLint *len); /* gl_mt.c */
 void gl_mt_note_attach(GLuint prog, GLuint sh);
 void gl_mt_note_program(GLuint prog);
+#endif
 
 void glAttachShader_mt(GLuint prog, GLuint shad) {
 	if (!gl_mt_enter(__func__)) {
 		return;
 	}
+#ifndef WARBAND_RELEASE
 	gl_mt_note_attach(prog, shad); /* [gpu] skinned/discard program flags */
+#endif
 	GLT_CALL(GLT_MISC, GLT_MASK_MISC, glAttachShader(prog, shad));
 	gl_mt_leave();
 }
@@ -83,7 +87,9 @@ GLuint glCreateProgram_mt(void) {
 		return 0;
 	GLuint r;
 	GLT_CALL(GLT_MISC, GLT_MASK_MISC, r = glCreateProgram());
+#ifndef WARBAND_RELEASE
 	gl_mt_note_program(r);
+#endif
 	gl_mt_leave();
 	return r;
 }
@@ -315,7 +321,9 @@ void glShaderSource_mt(GLuint handle, GLsizei count, const GLchar *const *string
 	if (!gl_mt_enter(__func__)) {
 		return;
 	}
+#ifndef WARBAND_RELEASE
 	gl_mt_note_shader_source(handle, count, string, length);
+#endif
 	GLT_CALL(GLT_MISC, GLT_MASK_MISC, glShaderSource_soloader(handle, count, string, length));
 	gl_mt_leave();
 }

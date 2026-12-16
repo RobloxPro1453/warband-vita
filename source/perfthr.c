@@ -16,8 +16,10 @@
 #include <so_util/so_util.h>
 
 extern so_module so_mod, fmod_mod;
+#ifndef WARBAND_RELEASE
 unsigned gl_mt_take_draws(void); /* gl_mt.c */
 void gl_mt_perf_line(unsigned frames, unsigned gl_cpu_us); /* gl_mt.c: [glt] line */
+#endif
 void perfgpu_line(unsigned frames); /* perfgpu.c: [gpu] line */
 void perfgame_line(void);           /* perfgame.c: [gth] line */
 
@@ -107,18 +109,17 @@ void perfthr_wrap(void *(**start)(void *), void **param) {
 
 /* GL owner thread, after every swap (eglSwapBuffers_mt). */
 void perfthr_tick(void) {
-    static SceInt64 t_start;
     static int gl_registered;
-    static unsigned frames, dsum, dmax;
     if (!gl_registered) {
         gl_registered = 1;
         reg(sceKernelGetThreadId(), "gl");
     }
-    unsigned d = gl_mt_take_draws();
 #ifdef WARBAND_RELEASE
-    (void)d; (void)t_start; (void)frames; (void)dsum; (void)dmax;
     return; /* release: thread registry only, no 10 s [thr]/[glt]/[gpu]/[gth] lines */
 #else
+    static SceInt64 t_start;
+    static unsigned frames, dsum, dmax;
+    unsigned d = gl_mt_take_draws();
     frames++;
     dsum += d;
     if (d > dmax)

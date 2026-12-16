@@ -32,7 +32,9 @@ static gl_state *me;       // state of the thread holding the lock
 
 volatile int gl_mt_fast_mode;
 volatile uintptr_t gl_mt_owner_key;
+#ifndef WARBAND_RELEASE
 glt_cat_t glt[GLT_N];
+#endif
 
 /* Buffers of meshes destroyed on the game thread (~rglMesh). Each id belongs only to
  * that dead mesh (fill_buffers is the only creator; copies never hold ids), so the
@@ -90,7 +92,9 @@ static void apply(gl_state *s) {
 
 static volatile SceUID gl_owner = -1;
 static unsigned dropped, owner_buf_deletes, owner_buf_gens, dropped_buf_ids;
+#ifndef WARBAND_RELEASE
 static unsigned slow_calls; /* owner/pre-owner calls that took the lock (since the last [glt] line) */
+#endif
 
 
 void gl_mt_count_gen(GLsizei n) { owner_buf_gens += n; }
@@ -134,7 +138,9 @@ int gl_mt_enter_slow(const char *fn) {
         return 0;
     }
     plk_lock(&gl_mtx, PLK_GL);
+#ifndef WARBAND_RELEASE
     slow_calls++;
+#endif
     if (tid != last_tid) {
         me = state_for(tid);
         apply(me);
@@ -345,6 +351,10 @@ static inline int uc_same(GLint loc, unsigned kind, const void *val, unsigned n)
     return 0;
 }
 
+/* Owner thread, before a draw that reaches vitaGL. Returns 1: skip it (gpu_noskin test).
+ * fr_draws counts the draws of the frame in every build (gl_mt_skip_empty_swap). */
+static uint32_t fr_draws; /* draws since the last swap (gl_mt_skip_empty_swap) */
+#ifndef WARBAND_RELEASE
 /* ---- GPU load attribution ([gpu] line, perfgpu.c) ---------------------------------- */
 /* Shader flags from the GLSL text (glShaderSource), ORed into the program on glAttachShader.
  * vitaGL names are small slot indices; direct mapped with the id as the check. */
@@ -398,8 +408,6 @@ static inline uint8_t prog_flags(GLuint prog) {
     return pgf[prog & (PFT_N - 1)].id == prog ? pgf[prog & (PFT_N - 1)].f : 0;
 }
 
-/* Owner thread, before a draw that reaches vitaGL. Returns 1: skip it (gpu_noskin test). */
-static uint32_t fr_draws; /* draws since the last swap (gl_mt_skip_empty_swap) */
 static inline int draw_stats(GLenum mode, GLsizei count) {
     uint32_t t = mode == GL_TRIANGLES ? (uint32_t)count / 3 :
                  (mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count > 2 ? (uint32_t)count - 2 : 0;
@@ -445,6 +453,15 @@ void gl_mt_take_tri_stats(gl_mt_tri_stats_t *o) {
     st_tri = st_tri_skin = st_tri_disc = st_tri_blend = st_tri_fbo = 0;
     st_draws = st_draws_skin = st_draws_disc = st_draws_blend = st_fbo_binds = st_skipped_test = 0;
 }
+#else
+/* release: no [gpu] line (perfgpu.c is not built): only the frame's draw count is kept */
+static inline int draw_stats(GLenum mode, GLsizei count) {
+    (void)mode;
+    (void)count;
+    fr_draws++;
+    return 0;
+}
+#endif
 
 static void filters_reset(void) {
     memset(cap_state, -1, sizeof(cap_state));
@@ -498,7 +515,9 @@ void glUseProgram_mt(GLuint program) {
     MT_SKIP_IF(cur.program == program, GLT_STATE);
     GLT_CALL(GLT_STATE, GLT_MASK_STATE, glUseProgram(program));
     cur.program = me->program = program;
+#ifndef WARBAND_RELEASE
     cur_pf = prog_flags(program);
+#endif
     me->set |= F_PROGRAM;
     MT_END();
 }
@@ -506,7 +525,9 @@ void glUseProgram_mt(GLuint program) {
 void glBindFramebuffer_mt(GLenum target, GLuint fb) {
     MT_BEGIN();
     GLT_CALL(GLT_MISC, GLT_MASK_MISC, glBindFramebuffer(target, fb));
+#ifndef WARBAND_RELEASE
     st_fbo_binds++;
+#endif
     if (target == GL_FRAMEBUFFER) { cur.fbo = me->fbo = fb; me->set |= F_FBO; }
     MT_END();
 }
@@ -583,7 +604,13 @@ void glDeleteTextures_mt(GLsizei n, const GLuint *ids) {
 void glDeleteProgram_mt(GLuint program) {
     if (!gl_mt_enter(__func__))
         return;
-    if (program && cur.program == program) { glUseProgram(0); cur.program = 0; cur_pf = 0; }
+    if (program && cur.program == program) {
+        glUseProgram(0);
+        cur.program = 0;
+#ifndef WARBAND_RELEASE
+        cur_pf = 0;
+#endif
+    }
     if (program) FORGET(program, program);
     GLT_CALL(GLT_MISC, GLT_MASK_MISC, glDeleteProgram(program));
     gl_mt_uniforms_forget();
@@ -791,7 +818,10 @@ void glVertexAttribPointer_mt(GLuint index, GLint size, GLenum type, GLboolean n
  * waits for the transfers (one finish per batch of uploads, not per upload). Owner thread only. */
 extern volatile int port_boot_done; /* bootload.c */
 static int xfer_pending;
-static unsigned xfer_waits, xfer_win, xfer_us;
+static unsigned xfer_waits;
+#ifndef WARBAND_RELEASE
+static unsigned xfer_win, xfer_us;
+#endif
 void gl_mt_note_upload(void) {
     if (port_boot_done)
         xfer_pending = 1;
@@ -799,24 +829,34 @@ void gl_mt_note_upload(void) {
 static inline void xfer_sync(void) {
     if (xfer_pending) {
         xfer_pending = 0;
+#ifndef WARBAND_RELEASE
         uint32_t t0 = sceKernelGetProcessTimeLow();
         sceGxmTransferFinish();
         xfer_us += sceKernelGetProcessTimeLow() - t0;
         xfer_win++;
+#else
+        sceGxmTransferFinish();
+#endif
         if (++xfer_waits == 1 || (xfer_waits % 1000) == 0)
             sceClibPrintf("[gl_mt] texture upload sync before draw (%u)\n", xfer_waits);
     }
 }
 
+#ifndef WARBAND_RELEASE
 static unsigned draw_calls; /* since the last perfthr_tick (perfthr.c), owner thread */
 unsigned gl_mt_take_draws(void) {
     unsigned n = draw_calls;
     draw_calls = 0;
     return n;
 }
+#else
+unsigned gl_mt_take_draws(void) { return 0; } /* release: no [glt] line, not counted */
+#endif
 
 static int draw_is_bad(const char *what, GLsizei count, int bad_indices) {
+#ifndef WARBAND_RELEASE
     draw_calls++;
+#endif
     uint32_t bad = va_bad & va_touched;
     va_touched = 0;
     if (!bad && !bad_indices)
@@ -929,16 +969,20 @@ static void go_fast(SceUID tid) {
     unsigned ns_timer = BENCH_NS(n, sink += sceKernelGetProcessTimeLow());
     unsigned ns_unif = BENCH_NS(n, glUniform1f(-1, 0.0f));
     timer_ns = ns_timer;
+#ifndef WARBAND_RELEASE
     slow_calls = 0;
+#endif
 
     filters_reset();
     filters_on = !dev_file(DATA_PATH "noglfilter");
+#ifndef WARBAND_RELEASE
     /* one-run GPU tests (delete the file afterwards): skinned draws skipped / 64x64 scissor */
     gpu_noskin = dev_file(DATA_PATH "gpu_noskin");
     gpu_fragtest = dev_file(DATA_PATH "gpu_fragtest");
     if (gpu_noskin || gpu_fragtest)
         sceClibPrintf("[gl_mt] GPU TEST:%s%s\n", gpu_noskin ? " gpu_noskin (characters invisible)" : "",
                       gpu_fragtest ? " gpu_fragtest (only a 64x64 corner is drawn)" : "");
+#endif
     uintptr_t tp = tp_volatile();
     int others = 0;
     int clash = perfthr_tp_clash(tp, tid, &others);
@@ -953,7 +997,9 @@ static void go_fast(SceUID tid) {
     }
     __sync_synchronize();
     unsigned ns_fast = BENCH_NS(n, glUniform1f_mt(-1, 0.0f));
+#ifndef WARBAND_RELEASE
     memset(glt, 0, sizeof(glt)); /* the bench calls are not engine calls */
+#endif
     sceClibPrintf("[gl_mt] fast path on (owner by %s, tp %08X, %d other threads, %d same tp), redundant-call filter %s: "
                   "lock path %u ns, GetThreadId %u ns, tp %u ns, timer %u ns, glUniform1f(-1) %u ns direct / %u ns via wrapper\n",
                   gl_mt_fast_mode == 2 ? "tp" : "tid", (unsigned)tp, others, clash, filters_on ? "on" : "off (noglfilter)",
@@ -961,10 +1007,12 @@ static void go_fast(SceUID tid) {
     (void)sink;
 }
 
+#ifndef WARBAND_RELEASE
 /* vitaGL counters (patches/vitagl.patch); weak so an unpatched vitaGL still links */
 extern uint32_t vgl_stat_unif_bytes __attribute__((weak));
 extern uint32_t vgl_stat_frag_rebuilds __attribute__((weak));
 static uint32_t last_unif_bytes, last_rebuilds, unif_max_frame, unif_sum, rebuild_sum;
+#endif
 
 /* Owner thread, end of every eglSwapBuffers_mt (no lock held). */
 /* Owner thread, eglSwapBuffers_mt, before the real swap. Returns 1: do not present this frame.
@@ -1004,6 +1052,7 @@ void gl_mt_frame_draws_reset(void) {
 }
 
 void gl_mt_frame_end(void) {
+#ifndef WARBAND_RELEASE
     if (&vgl_stat_unif_bytes) {
         uint32_t b = vgl_stat_unif_bytes, d = b - last_unif_bytes;
         last_unif_bytes = b;
@@ -1016,6 +1065,7 @@ void gl_mt_frame_end(void) {
         rebuild_sum += r - last_rebuilds;
         last_rebuilds = r;
     }
+#endif
     static unsigned frames_after_boot;
     static int fast_blocked;
     if (!gl_mt_fast_mode && !fast_blocked && port_boot_done && ++frames_after_boot >= 4) {
