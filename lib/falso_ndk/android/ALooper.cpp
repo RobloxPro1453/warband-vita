@@ -143,6 +143,7 @@ ALooper* ALooper_prepare(int opts) {
     if (ret != nullptr) return ret;
 
     auto * ial = (internal_ALooper *) malloc(sizeof(internal_ALooper));
+    ial->mEpollFd = -1;
     ial->mAllowNonCallbacks = opts == ALOOPER_PREPARE_ALLOW_NON_CALLBACKS;
     ial->mSendingMessage = false;
     ial->mPolling = false;
@@ -538,6 +539,8 @@ int ALooper_pollAll(int timeoutMillis, int* outFd, int* outEvents, void** outDat
 #endif
                 return ALOOPER_POLL_TIMEOUT;
             }
+            int64_t remaining = (int64_t)(endTime - now);
+            timeoutMillis = remaining > INT_MAX ? INT_MAX : (int)remaining;
         }
     }
 

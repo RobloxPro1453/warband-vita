@@ -198,7 +198,7 @@ AAssetDir* AAssetManager_openDir(AAssetManager* mgr, const char* dirName) {
 
 const char* AAssetDir_getNextFileName(AAssetDir* assetDir) {
     ALOGE("UNIMPLEMENTED: AAssetDir_getNextFileName: %p", assetDir);
-    return "";
+    return nullptr;
 }
 
 void AAssetDir_close(AAssetDir* assetDir) {

@@ -42,12 +42,12 @@ int fndk_sensors_poll(SceSize args, void * argp) {
 
             switch (ASensor_getType(s)) {
             case ASENSOR_TYPE_ACCELEROMETER: {
-                ASensorVector v;
+                ASensorVector v = {};
                 v.y = sensor.accelerometer.x * ASENSOR_STANDARD_GRAVITY * -1;
                 v.z = sensor.accelerometer.y * ASENSOR_STANDARD_GRAVITY * -1;
                 v.x = sensor.accelerometer.z * ASENSOR_STANDARD_GRAVITY * -1;
 
-                ASensorEvent e;
+                ASensorEvent e = {};
                 e.version = sizeof(ASensorEvent);
                 e.type = ASENSOR_TYPE_ACCELEROMETER;
                 e.sensor = ASensor_getHandle(s);

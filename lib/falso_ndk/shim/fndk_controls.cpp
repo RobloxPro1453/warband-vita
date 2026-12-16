@@ -556,7 +556,7 @@ void pollPad() {
     for (int i = 0; i < fndk_button_mapping_count; i++) {
         ButtonMapping & m = fndk_button_mapping[i];
         if (pressed_buttons & m.sce_button) {
-            inputEvent e;
+            inputEvent e = {};
             e.source = fndk_button_event_source; // Override fndk_button_event_source to change, e.g. to AINPUT_SOURCE_DPAD
             e.keycode = m.android_button;
             e.action = AKEY_EVENT_ACTION_DOWN;
@@ -565,7 +565,7 @@ void pollPad() {
             AInputEvent* aie = AInputEvent_create(&e);
             AInputQueue_enqueueEvent(inputQueue, aie);
         } else if (released_buttons & m.sce_button) {
-            inputEvent e;
+            inputEvent e = {};
             e.source = fndk_button_event_source;
             e.keycode = m.android_button;
             e.action = AKEY_EVENT_ACTION_UP;

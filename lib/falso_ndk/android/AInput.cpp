@@ -198,6 +198,8 @@ AInputEvent *AInputEvent_create(const inputEvent *e) {
     } else {
         sceKernelUnlockLwMutex(&_event_pool_lock, 1);
         ret = static_cast<inputEvent*>(malloc(sizeof(inputEvent)));
+        if (!ret)
+            return nullptr;
     }
     memcpy(ret, e, sizeof(inputEvent));
     return reinterpret_cast<AInputEvent*>(ret);
