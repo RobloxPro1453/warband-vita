@@ -72,6 +72,11 @@ static inline __attribute__((always_inline)) void gl_mt_leave(void) {
     gl_mt_leave_slow();
 }
 
+#ifdef WARBAND_RELEASE
+/* release: no [glt] line, so no timing and no counters (a skipped call just returns) */
+#define GLT_CALL(cat, mask, call) do { call; } while (0)
+#define GLT_SKIP(cat) do { } while (0)
+#else
 /* GL-thread timing ([glt] line every 10 s, gl_mt_perf_line). Every (mask+1)-th call that
  * reaches vitaGL is timed with sceKernelGetProcessTimeLow; totals are scaled up. */
 enum { GLT_DRAW, GLT_UNIF, GLT_STATE, GLT_MISC, GLT_N };
@@ -83,10 +88,6 @@ extern glt_cat_t glt[GLT_N];
 #define GLT_MASK_UNIF 31
 #define GLT_MASK_STATE 31
 #define GLT_MASK_MISC 0
-#ifdef WARBAND_RELEASE
-/* release: no [glt] line, so no timing */
-#define GLT_CALL(cat, mask, call) do { call; } while (0)
-#else
 #define GLT_CALL(cat, mask, call) do { \
         if ((++glt[cat].calls & (mask)) == 0) { \
             uint32_t _glt_t0 = sceKernelGetProcessTimeLow(); \
@@ -97,6 +98,6 @@ extern glt_cat_t glt[GLT_N];
             call; \
         } \
     } while (0)
-#endif
 #define GLT_SKIP(cat) (glt[cat].skips++)
+#endif
 #endif
