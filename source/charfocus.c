@@ -282,6 +282,148 @@ static int pcheck_hook(uint8_t *w, float dt) {
     return ret;
 }
 
+/* Inventory_window (loot, trade, own inventory): Triangle on the loot screen takes all the loot.
+ * The engine moves an item with two check_slot(Item&, side, slot) 0x304890 calls: the first picks
+ * the item up (slot kind = -1, held item at +0xc38, +0xc34 = 1), the second drops it on an empty
+ * slot (+0xc34 = 0). check_inventory_menu 0x301860 does exactly this for its own quick move
+ * (0x302a90: first empty slot of the other side, then check_slot there), so the port does the same
+ * for every loot slot and the engine keeps its own rules (horse in mode 3, trade gold, quest items).
+ *   +0x04  mode: 2 = trade (merchant), 0 = own inventory (side 1 = *(cur_game+0x6e0), 9 slots)
+ *   +0x14  side 1 troop; side 0 = *(cur_game+0x6dc) (the player)
+ *   +0xaf8 number of sides shown (inventory columns)
+ *   troop +0x2d0 inventory Item[slot] (8 bytes, kind -1 = empty); equipment is +0xf68 (sides 2/3),
+ *   so slot 0 of side 0 is already the first inventory slot.
+ *   Slot count per troop (the same code at 0x301898 and 0x302a0c): non-hero 90; hero by the
+ *   Inventory Management level (troop +0x286 & 15, capped by skills +0x16e4) from the table at
+ *   0x3b2db0 {30, 36, ... 84, 96}, 96 past 10.
+ * Modes seen on the device: 1 = loot (also forced village supplies), 2 = trade. Only mode 1 is used.
+ * The engine itself uses Triangle (slot 100, "Equip" on the screen): 0x301fbc equips the item under
+ * the cursor when mode != 2. It finds that item by the cursor position, not by the gamepad focus:
+ * rglWindow_manager::is_over_widget(rgl_window_manager, side panel *(window +0x1b8 + side*4),
+ * rgl_window_manager +0x10) first, then the slot widgets of that side. The gamepad moves that
+ * position with the focus, a touch puts it where the finger was. The port uses the same test:
+ * Triangle takes all only while the cursor is over the loot panel (side 1) and the loot side has
+ * items; then the press is hidden from the engine. Over the player's own inventory or equipment,
+ * or with the loot side empty, Triangle reaches the engine unchanged (Equip). */
+#define IW_MODE      0x04
+#define IW_OTHER     0x14
+#define IW_SIDES     0xaf8
+#define IW_HELD      0xc34
+#define G_PLAYER     0x6dc
+#define G_STASH      0x6e0
+#define TR_ITEMS     0x2d0
+#define TR_HERO      0x248   /* & 0x10 */
+#define TR_INV_MGMT  0x286   /* & 15 */
+#define SK_INV_MAX   0x16e4
+#define INV_TABLE    0x3b2db0
+#define INV_MAX      96      /* slot widgets per side (+0x1f8, 0x180 bytes) */
+#define MODE_TRADE   2
+#define MODE_LOOT    1
+static int (*icheck_orig)(uint8_t *w, float dt);
+static void (*icheck_slot)(uint8_t *w, int32_t *item, int side, int slot);
+static void (*irefresh)(uint8_t *w);
+static const int *inv_table;
+static uint8_t *skills_p;
+static uint8_t *wman;          /* rgl_window_manager 0x3e6188; +0x10 cursor position (rglVec2) */
+static int (*is_over)(uint8_t *wm, const uint8_t *widget, const float *pos);
+#define IW_PANEL     0x1b8   /* side panel widgets [side] */
+static int i_last_mode = -9, i_last_other = -9;
+
+static uint8_t *troop_at(int t) {
+    uint8_t *g = cur_game_p ? *cur_game_p : 0;
+    uint8_t *troops = g ? *(uint8_t **)(g + G_TROOPS) : 0;
+    if (!troops || t < 0 || t > 4096)
+        return 0;
+    return troops + t * TROOP_SIZE;
+}
+
+/* the slot count the window uses for troop t */
+static int inv_slots(uint8_t *w, int t) {
+    uint8_t *g = *cur_game_p, *r = troop_at(t);
+    int n;
+    if (!r)
+        return 0;
+    if (t == *(int *)(g + G_STASH) && *(int *)(w + IW_MODE) == 0)
+        return 9;
+    if (!(r[TR_HERO] & 0x10))
+        n = 90;
+    else {
+        int lv = *(uint16_t *)(r + TR_INV_MGMT) & 15, cap = *(int *)(skills_p + SK_INV_MAX);
+        if (lv > cap)
+            lv = cap;
+        n = (unsigned)lv <= 10 ? inv_table[lv] : 96;
+    }
+    return n < 0 ? 0 : n > INV_MAX ? INV_MAX : n;
+}
+
+/* 0 when the loot side is empty (nothing done), else 1 */
+static int take_all(uint8_t *w) {
+    uint8_t *g = *cur_game_p;
+    int pt = *(int *)(g + G_PLAYER), lt = *(int *)(w + IW_OTHER);
+    uint8_t *pr = troop_at(pt), *lr = troop_at(lt);
+    if (!pr || !lr || pt == lt)
+        return 0;
+    int32_t *pi = (int32_t *)(pr + TR_ITEMS), *li = (int32_t *)(lr + TR_ITEMS);
+    int np = inv_slots(w, pt), nl = inv_slots(w, lt);
+    int moved = 0, left = 0, j = 0, i;
+    for (i = 0; i < nl && li[i * 2] == -1; i++)
+        ;
+    if (i == nl)
+        return 0;
+    for (i = 0; i < nl; i++) {
+        if (li[i * 2] == -1)
+            continue;
+        while (j < np && pi[j * 2] != -1)
+            j++;
+        if (j >= np) {
+            left++;
+            continue;
+        }
+        icheck_slot(w, &li[i * 2], 1, i);           /* pick up */
+        if (!*(int *)(w + IW_HELD)) {
+            left++;                                  /* the engine kept it there */
+            continue;
+        }
+        icheck_slot(w, &pi[j * 2], 0, j);            /* drop on the empty slot */
+        if (*(int *)(w + IW_HELD)) {
+            icheck_slot(w, &li[i * 2], 1, i);       /* refused: put it back */
+            sceClibPrintf("[lootall] slot %d not taken (held %d after putting back)\n", i, *(int *)(w + IW_HELD));
+            left++;
+            if (*(int *)(w + IW_HELD))
+                break;
+            continue;
+        }
+        moved++;
+    }
+    for (i++; i < nl; i++)
+        if (li[i * 2] != -1)
+            left++;
+    irefresh(w);
+    sceClibPrintf("[lootall] moved %d items, %d left (slots: you %d, loot %d)\n", moved, left, np, nl);
+    return 1;
+}
+
+static int icheck_hook(uint8_t *w, float dt) {
+    int mode = *(int *)(w + IW_MODE);
+    if (mode != i_last_mode || *(int *)(w + IW_OTHER) != i_last_other) {
+        i_last_mode = mode;
+        i_last_other = *(int *)(w + IW_OTHER);
+        sceClibPrintf("[lootall] inventory window: mode %d, sides %d, other troop %d\n",
+                      mode, *(int *)(w + IW_SIDES), *(int *)(w + IW_OTHER));
+    }
+    int *k = (int *)pkeys;
+    int take = k && k[PK_Y] && !k[PK_PREV + PK_Y] && !k[0] && mode == MODE_LOOT
+            && *(int *)(w + IW_SIDES) >= 2 && !*(int *)(w + IW_HELD)
+            && *(uint8_t **)(w + IW_PANEL + 4)
+            && is_over(wman, *(uint8_t **)(w + IW_PANEL + 4), (const float *)(wman + 0x10)) == 1;
+    if (take && (take = take_all(w)))
+        k[PK_PREV + PK_Y] = 1;   /* no Triangle edge for the engine's equip (0x301fbc) */
+    int ret = icheck_orig(w, dt);
+    if (take)
+        k[PK_PREV + PK_Y] = 0;
+    return ret;
+}
+
 void charfocus_patch(void) {
     cur_game_p = (uint8_t **)so_symbol(&so_mod, "cur_game");                  /* 0x7b1904 */
     uintptr_t chk = so_symbol(&so_mod, "_ZN16Character_window5checkEf");      /* 0x2ba560 */
@@ -298,4 +440,15 @@ void charfocus_patch(void) {
     if (pchk)
         pcheck_orig = (void *)make_trampoline(pchk, (uintptr_t)&pcheck_hook, px);
     sceClibPrintf("[partyfocus] %s\n", pcheck_orig ? "on" : "OFF");
+    uintptr_t ichk = so_symbol(&so_mod, "_ZN16Inventory_window5checkEf");      /* 0x2ff8b8 */
+    icheck_slot = (void *)so_symbol(&so_mod, "_ZN16Inventory_window10check_slotER4Itemii"); /* 0x304890 */
+    irefresh = (void *)so_symbol(&so_mod, "_ZN16Inventory_window13refresh_menusEv");       /* 0x302ea4 */
+    skills_p = (uint8_t *)so_symbol(&so_mod, "skills");                        /* 0x2780db0 */
+    wman = (uint8_t *)so_symbol(&so_mod, "rgl_window_manager");                /* 0x3e6188 */
+    is_over = (void *)so_symbol(&so_mod, "_ZN17rglWindow_manager14is_over_widgetEPK14rglWidget_baseRK7rglVec2"); /* 0x2156c0 */
+    inv_table = (const int *)(so_mod.text_base + INV_TABLE);
+    static const uint32_t ix[2] = { 0xE92D4FF0, 0xE24DDFD3 }; /* push {r4-fp,lr}; sub sp, #0x34c */
+    if (ichk && icheck_slot && irefresh && skills_p && pkeys && wman && is_over && inv_table[0] == 30 && inv_table[10] == 96)
+        icheck_orig = (void *)make_trampoline(ichk, (uintptr_t)&icheck_hook, ix);
+    sceClibPrintf("[lootall] %s\n", icheck_orig ? "on" : "OFF");
 }

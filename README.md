@@ -190,6 +190,7 @@ All physical buttons, no on-screen buttons.
 | Circle twice quickly on the world map | Keep waiting without holding Circle: time keeps flowing until you press any button |
 | Cross on a save (Load Game) | Load it. Square selects a save without loading it, for Delete |
 | Triangle on a party screen (after a battle, garrison, hiring) | Moves the whole stack of the selected troop. Cross moves one |
+| Triangle on the loot side of a loot screen | Takes all the loot into your inventory until it is full. On your own items Triangle equips as before |
 | Hold L + R at launch | Repair the installation |
 
 The game's Options > Controls screen shows the layout with Vita buttons.
@@ -551,6 +552,7 @@ Oyunu tamamen PS Vita'nın fiziksel tuşlarıyla oynayabilirsiniz. Ekranda sanal
 | Dünya haritasında Daire'ye hızlıca iki kez basmak | Daire'yi basılı tutmadan beklemeye devam eder. Herhangi bir tuşa basana kadar zaman akar. |
 | Kayıt yükleme ekranında Çarpı | Seçili kaydı yükler. Kaydı silmek için yüklemeden seçmek istediğinizde Kare tuşunu kullanın. |
 | Birlik ekranında Üçgen (savaş sonrası, garnizon, asker kiralama) | Seçili askerin tamamını tek seferde taşır. Çarpı tek tek taşır. |
+| Ganimet ekranında, imleç ganimet tarafındayken Üçgen | Envanter dolana kadar bütün ganimeti alır. Kendi eşyalarının üzerindeyken Üçgen eskisi gibi kuşanır. |
 | Oyun açılırken L + R (basılı tutun) | Kurulumu onarır. |
 
 Oyunun Seçenekler > Kontroller (Controls) ekranında PS Vita için hazırlanan kontrol şemasını görebilirsiniz.
