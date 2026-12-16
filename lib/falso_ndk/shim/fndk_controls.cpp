@@ -19,6 +19,7 @@
 
 #include "android/keycodes.h"
 #include "android/AInput.h"
+#include "shim/fndk_controls_math.h"
 
 extern "C" {
     float L_INNER_DEADZONE __attribute__((weak)) = 0.20f;
@@ -36,18 +37,6 @@ SceTouchPanelInfo panelInfoBack;
 
 void pollTouch();
 void pollPad();
-
-float lerp(float x1, float y1, float x3, float y3, float x2) {
-    return ((x2-x1)*(y3-y1) / (x3-x1)) + y1;
-}
-
-float coord_normalize(float val, float deadzone_min, float deadzone_max) {
-    float sign = (val < 0) ? -1.0f : 1.0f;
-
-    if (fabsf(val) < deadzone_min) return 0.f;
-    if (fabsf(val) > deadzone_max) return 1.0f*sign;
-    return lerp(0.f, deadzone_min * sign, 1.0f*sign, deadzone_max*sign, val);
-}
 
 void fndk_controls_init(AInputQueue * queue) {
     // Enable analog sticks and touchscreen
@@ -152,7 +141,8 @@ void pollTouch() {
 
     int numPointersMoved = 0;
 
-    sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
+    if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) <= 0)
+        memset(&touch, 0, sizeof(touch));
     // Test hook (press.req "touch", source/main.c): a contact at the screen centre for that
     // many polls. Hardware ids are 0-127, so 200 never collides. Before the Options check below,
     // which still blocks it when the front panel is off.
@@ -388,9 +378,12 @@ extern "C" { volatile uint8_t fndk_injected_lx = 0, fndk_injected_ly = 0, fndk_i
 
 extern "C" { volatile uint32_t fndk_poll_n = 0, fndk_poll_blocked = 0, fndk_poll_btn = 0; }
 void pollPad() {
-    SceCtrlData pad;
+    SceCtrlData pad = {};
     fndk_poll_n++;
-    sceCtrlPeekBufferPositiveExt2(0, &pad, 1);
+    if (sceCtrlPeekBufferPositiveExt2(0, &pad, 1) <= 0) {
+        pad.buttons = 0;
+        pad.lx = pad.ly = pad.rx = pad.ry = 128;
+    }
     if (fndk_injected_lx) pad.lx = fndk_injected_lx;
     if (fndk_injected_ly) pad.ly = fndk_injected_ly;
     if (fndk_injected_rx) pad.rx = fndk_injected_rx;
@@ -401,8 +394,9 @@ void pollPad() {
     if (fndk_input_suspended) {
         input_blocked = true;
     } else if (input_blocked) {
-        SceTouchData f;
-        sceTouchPeek(SCE_TOUCH_PORT_FRONT, &f, 1);
+        SceTouchData f = {};
+        if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &f, 1) <= 0)
+            memset(&f, 0, sizeof(f));
         // Only mapped buttons count: status bits (INTERCEPTED, HEADPHONE...)
         // could otherwise keep the pad blocked for good.
         uint32_t mask = 0;
@@ -413,8 +407,9 @@ void pollPad() {
         // rear touch does nothing, so it must not hold the pad blocked after the keyboard closes.
         int rear = 0;
 #ifdef FNDK_REAR_TOUCH
-        SceTouchData b;
-        sceTouchPeek(SCE_TOUCH_PORT_BACK, &b, 1);
+        SceTouchData b = {};
+        if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &b, 1) <= 0)
+            memset(&b, 0, sizeof(b));
         for (int i = 0; i < b.reportNum; i++)
             if (b.report[i].x >= BACK_TOUCH_MARGIN && b.report[i].x < panelInfoBack.maxAaX - BACK_TOUCH_MARGIN)
                 rear++;
@@ -538,8 +533,9 @@ void pollPad() {
     // Optional (off by default): rear panel quadrants
     //   upper-left -> L1, upper-right -> R1, lower-left -> L3, lower-right -> R3
     if (!input_blocked) {
-        SceTouchData t;
-        sceTouchPeek(SCE_TOUCH_PORT_BACK, &t, 1);
+        SceTouchData t = {};
+        if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &t, 1) <= 0)
+            memset(&t, 0, sizeof(t));
         int midY = (panelInfoBack.minAaY + panelInfoBack.maxAaY) / 2;
         int midX = (panelInfoBack.minAaX + panelInfoBack.maxAaX) / 2;
         for (int i = 0; i < t.reportNum; i++) {
@@ -585,10 +581,10 @@ void pollPad() {
     lastRx = rx;
     lastRy = ry;
 
-    lx = coord_normalize(((float)pad.lx - 128.0f) / 128.0f, L_INNER_DEADZONE, L_OUTER_DEADZONE);
-    ly = coord_normalize(((float)pad.ly - 128.0f) / 128.0f, L_INNER_DEADZONE, L_OUTER_DEADZONE);
-    rx = coord_normalize(((float)pad.rx - 128.0f) / 128.0f, R_INNER_DEADZONE, R_OUTER_DEADZONE);
-    ry = coord_normalize(((float)pad.ry - 128.0f) / 128.0f, R_INNER_DEADZONE, R_OUTER_DEADZONE);
+    lx = fndk_coord_normalize(((float)pad.lx - 128.0f) / 128.0f, L_INNER_DEADZONE, L_OUTER_DEADZONE);
+    ly = fndk_coord_normalize(((float)pad.ly - 128.0f) / 128.0f, L_INNER_DEADZONE, L_OUTER_DEADZONE);
+    rx = fndk_coord_normalize(((float)pad.rx - 128.0f) / 128.0f, R_INNER_DEADZONE, R_OUTER_DEADZONE);
+    ry = fndk_coord_normalize(((float)pad.ry - 128.0f) / 128.0f, R_INNER_DEADZONE, R_OUTER_DEADZONE);
     // World map: the right stick turns the camera; at full tilt it turned so fast that 30 fps
     // looked jerky. Map top window seen in the last 250 ms (Map_window::check hook) -> slower turn.
     if (fndk_map_seen_us && sceKernelGetProcessTimeLow() - fndk_map_seen_us < 250000)
