@@ -171,7 +171,9 @@ Good to know:
 
 ### Controls
 
-All physical buttons, no on-screen buttons.
+All physical buttons, no on-screen buttons. Exception: the left and right columns of the Custom
+Battle setup screen (side options such as faction, map and troop settings) only respond to front
+touch; the gamepad reaches the middle column, including Start.
 
 | Vita | Action |
 |---|---|
@@ -276,8 +278,9 @@ The Custom Battle numbers are from the Farmhouse scene. Other scenes can differ.
   with your other plugins turned off.
 - **Can I put the game data on uma0: or imc0:?** No. The game reads its data only from
   `ux0:data/warband/`. If you use an SD2Vita, it has to be mounted as ux0:.
-- **Does it work on a PS TV?** It has not been tested. All controls are on the physical buttons,
-  so the touch screen is not needed.
+- **Does it work on a PS TV?** It has not been tested. Most of the game uses the physical
+  buttons, but the side columns of the Custom Battle setup screen only respond to front touch,
+  which a PS TV does not have; those columns cannot be edited there.
 - **Do I need to overclock?** No. The game sets its own CPU clock (444 MHz).
 - **Sleep mode:** sleep and resume were tested briefly on a Vita that also runs the rePatch
   plugin. If the game has problems after sleep on a Vita without rePatch, the
@@ -531,7 +534,7 @@ Aşağıdaki ekran görüntülerinin tamamı PS Vita 1000 modelinde alındı.
 
 ### Kontroller
 
-Oyunu tamamen PS Vita'nın fiziksel tuşlarıyla oynayabilirsiniz. Ekranda sanal tuş bulunmuyor.
+Oyunu PS Vita'nın fiziksel tuşlarıyla oynayabilirsiniz. Ekranda sanal tuş bulunmuyor. Tek istisna: Özel Savaş (Custom Battle) kurulum ekranının sol ve sağ sütunları (taraf, harita, asker sayısı gibi yan seçenekler) yalnızca ön dokunmatik ekrana yanıt verir; oyun kolu orta sütunu ve Başla'yı kullanır.
 
 | PS Vita | İşlev |
 |---|---|
@@ -620,7 +623,7 @@ Portun hedefi **30 FPS**. Aşağıdaki değerler geliştirme sırasında gerçek
 
 - **Oyun açılmıyor, ne yapmalıyım?** Öncelikle kubridge eklentisini kontrol edin. bythos14 sürümünü kullandığınızdan, taiHEN ayar dosyasındaki `*KERNEL` bölümüne doğru satırı eklediğinizden ve cihazı yeniden başlattığınızdan emin olun (bkz. [Gereksinimler](#gereksinimler)). Sorun devam ederse diğer eklentilerinizi geçici olarak devre dışı bırakıp tekrar deneyin.
 - **Oyun dosyalarını `uma0:` veya `imc0:` üzerinde tutabilir miyim?** Hayır. Oyun verileri yalnızca `ux0:data/warband/` konumundan okunuyor. SD2Vita kullanıyorsanız cihazınızda `ux0:` olarak tanımlanmış olmalı.
-- **PS TV'de çalışıyor mu?** Henüz test edilmedi. Ancak tüm kontroller fiziksel tuşlara atandığı için dokunmatik ekran zorunlu değil.
+- **PS TV'de çalışıyor mu?** Henüz test edilmedi. Oyunun büyük kısmı fiziksel tuşlarla oynanıyor ancak Özel Savaş (Custom Battle) kurulum ekranının yan sütunları yalnızca ön dokunmatik ekrana yanıt verir; PS TV'de dokunmatik ekran olmadığı için bu sütunlar orada değiştirilemez.
 - **Overclock yapmam gerekiyor mu?** Hayır. Oyun CPU frekansını otomatik olarak 444 MHz'e ayarlıyor.
 - **Uyku moduyla ilgili bir sorun var mı?** Uyku modu ve oyuna geri dönme, rePatch eklentisinin de kurulu olduğu bir Vita'da kısa süreli olarak test edildi. rePatch kurulu olmayan bir cihazda uyku modundan çıkınca sorun yaşarsanız [FdFix](https://github.com/TheOfficialFloW/FdFix) eklentisi yardımcı olabilir. FdFix, diğer so-loader portlarında da öneriliyor ancak kendi dokümantasyonunda rePatch ile birlikte kullanılmaması gerektiği belirtiliyor. FdFix bu portla henüz test edilmedi.
 
