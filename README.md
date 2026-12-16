@@ -6,6 +6,10 @@
 
 *Calradia is calling...*
 
+[![Release trailer](https://img.youtube.com/vi/6B75ky1CBkw/maxresdefault.jpg)](https://youtu.be/6B75ky1CBkw)
+
+*Release trailer (YouTube)*
+
 [English](#english) | [Türkçe](#türkçe)
 
 ---
