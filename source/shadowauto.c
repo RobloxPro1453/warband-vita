@@ -20,8 +20,10 @@
  *     (3.5 + 2 MB, about what the shadows themselves take), OFF ("wait") until then. The same phy
  *     margin applies to a re-ON after a count OFF.
  *   - while ON, OFF when: alive >= 95 for 2 s (count), free PHYCONT < 3.5 MB for 2 s (phy),
- *     vgl_oom_events rose (oom), game fps < 27 for 5 s (fps; only from 30 s after the first tick and
- *     10 s after the last switch).
+ *     vgl_oom_events rose (oom), slow frames add up to 5 s (fps; only from 30 s after the first tick and
+ *     10 s after the last switch). A sample below 27 fps adds its length to a counter, a faster one takes
+ *     1/fps_decay (8) of its length off: 5 s in a row turns them off as before, and so do short dips that
+ *     keep coming (a user's 25v25: shadows on dipped to 22-25 again and again, off stayed near 30).
  *     Why fps and not limiter sleep < 2 ms/fr: a 25v25 test battle ran 29.2-29.9 fps
  *     with shadows on but limiter sleep only 0.3-0.6 ms/fr the whole battle, and every 25v25 log
  *     (shadows off too) had 22-28 fps and < 1 ms sleep in the first ~20 s (deployment,
@@ -39,7 +41,7 @@
  *
  * Switches (ux0:data/warband/): noshadowauto = all off (rgl_config values untouched, the engine behaviour).
  * shadowauto.txt (optional, "key value" lines): on_max 80, off_min 95, off_secs 2, phy_min_kb 3584,
- * fps_min 27, fps_secs 5, fps_after_s 30, reon 1, reon_max 70, reon_secs 10, decide_ms 2000, detail 0.05,
+ * fps_min 27, fps_secs 5, fps_decay 8, fps_after_s 30, reon 1, reon_max 70, reon_secs 10, decide_ms 2000, detail 0.05,
  * allscenes 0 (1 = ignore the scene list), status_secs 10 (status line period in a mission, 0 off),
  * on_calm_secs 3, on_margin_kb 2048.
  *
@@ -69,7 +71,7 @@ int perfgame_lim_sleep_total(uint32_t *us);                      /* perfgame.c *
 
 /* thresholds (shadowauto.txt) */
 static int k_on_max = 80, k_off_min = 95, k_off_secs = 2, k_phy_min_kb = 3584, k_fps_min = 27,
-           k_fps_secs = 5, k_fps_after_s = 30, k_reon = 1, k_reon_max = 70, k_reon_secs = 10, k_decide_ms = 2000, k_allscenes = 0,
+           k_fps_secs = 5, k_fps_decay = 8, k_fps_after_s = 30, k_reon = 1, k_reon_max = 70, k_reon_secs = 10, k_decide_ms = 2000, k_allscenes = 0,
            k_status_secs = 10, k_on_calm_secs = 3, k_on_margin_kb = 2048;
 static float k_detail = 0.05f;
 
@@ -95,6 +97,7 @@ static struct {
     uint32_t t_sample, t_status;
     uint32_t oom0, sleep0, frames0, t_fr0; /* limiter sleep and game frames at t_fr0 */
     uint32_t c_count, c_phy, c_fps, c_reon; /* condition start, ms (0 = condition false) */
+    uint32_t slow_ms; /* fps guard: slow sample time, decays on fast samples (shadows ON only) */
     uint32_t on_ms, t_on_since;
     int n_on, n_off, n_susp, max_alive, min_phy_kb;
     int suspended;
@@ -178,6 +181,7 @@ static void set_state(int on, int reason, uint32_t t, int alive, int slots, int 
     m.last_reason = reason;
     m.t_switch = t;
     m.c_count = m.c_phy = m.c_fps = m.c_reon = 0;
+    m.slow_ms = 0;
     if (!m.suspended)
         write_cfg(on);
     sceClibPrintf("[shadow] mission %s agents %d: %s (%s) | slots %d, phy free %d KB, oom %u, fps %d.%d, lim sleep "
@@ -329,14 +333,21 @@ void shadowauto_tick(uint8_t *mission) {
         /* fps guard: not in the first fps_after_s of the mission (deployment and streaming are slow with
          * or without shadows) nor 10 s after a switch; a sample without fps restarts the window */
         int guard = t - m.t_first >= (uint32_t)k_fps_after_s * 1000 && t - m.t_switch >= 10000;
-        m.c_fps = guard && fps10 >= 0 && fps10 < k_fps_min * 10 ? (m.c_fps ? m.c_fps : t) : 0;
+        if (guard && fps10 >= 0) {
+            if (fps10 < k_fps_min * 10)
+                m.slow_ms += dt;
+            else {
+                uint32_t dec = dt / (uint32_t)(k_fps_decay > 0 ? k_fps_decay : 1);
+                m.slow_ms = m.slow_ms > dec ? m.slow_ms - dec : 0;
+            }
+        }
         if (oom)
             m.final_off = 1, set_state(0, R_OOM, t, alive, slots, phy_kb, spf, "vgl oom");
         else if (m.c_phy && t - m.c_phy >= need) {
             sceClibSnprintf(why, sizeof(why), "phy < %d KB for %d s", k_phy_min_kb, k_off_secs);
             m.final_off = 1, set_state(0, R_PHY, t, alive, slots, phy_kb, spf, why);
-        } else if (m.c_fps && t - m.c_fps >= (uint32_t)k_fps_secs * 1000) {
-            sceClibSnprintf(why, sizeof(why), "fps < %d for %d s", k_fps_min, k_fps_secs);
+        } else if (m.slow_ms >= (uint32_t)k_fps_secs * 1000) {
+            sceClibSnprintf(why, sizeof(why), "fps < %d for %d s (dips add up)", k_fps_min, k_fps_secs);
             m.final_off = 1, set_state(0, R_FPS, t, alive, slots, phy_kb, spf, why);
         } else if (m.c_count && t - m.c_count >= need) {
             sceClibSnprintf(why, sizeof(why), "count >= %d for %d s", k_off_min, k_off_secs);
@@ -401,7 +412,7 @@ static void read_keys(void) {
     b[n] = 0;
     static const struct { const char *k; int *v; } keys[] = {
         { "on_max", &k_on_max }, { "off_min", &k_off_min }, { "off_secs", &k_off_secs },
-        { "phy_min_kb", &k_phy_min_kb }, { "fps_min", &k_fps_min }, { "fps_secs", &k_fps_secs },
+        { "phy_min_kb", &k_phy_min_kb }, { "fps_min", &k_fps_min }, { "fps_secs", &k_fps_secs }, { "fps_decay", &k_fps_decay },
         { "fps_after_s", &k_fps_after_s },
         { "reon", &k_reon }, { "reon_max", &k_reon_max }, { "reon_secs", &k_reon_secs },
         { "decide_ms", &k_decide_ms }, { "allscenes", &k_allscenes }, { "status_secs", &k_status_secs },
@@ -446,9 +457,9 @@ void shadowauto_patch(void) {
     read_keys();
     sa_on = 1;
     sceClibPrintf("[shadow] auto on: on <= %d agents (off at >= %d for %d s), phy min %d KB, fps guard < %d fps "
-                  "for %d s (from %d s), re-on %s (<= %d for %d s), %s, detail %d.%02d, decide at %d ms, on once %d fps "
+                  "adding up to %d s (decay 1/%d, from %d s), re-on %s (<= %d for %d s), %s, detail %d.%02d, decide at %d ms, on once %d fps "
                   "for %d s and phy >= %d KB, write hook on\n",
-                  k_on_max, k_off_min, k_off_secs, k_phy_min_kb, k_fps_min, k_fps_secs, k_fps_after_s, k_reon ? "on" : "off",
+                  k_on_max, k_off_min, k_off_secs, k_phy_min_kb, k_fps_min, k_fps_secs, k_fps_decay, k_fps_after_s, k_reon ? "on" : "off",
                   k_reon_max, k_reon_secs, k_allscenes ? "all scenes" : "field scenes", H2(k_detail), k_decide_ms,
                   k_fps_min + 1, k_on_calm_secs, k_phy_min_kb + k_on_margin_kb);
 }
