@@ -6,9 +6,9 @@
 
 *Calradia is calling...*
 
-[![Release trailer](https://img.youtube.com/vi/6B75ky1CBkw/maxresdefault.jpg)](https://youtu.be/6B75ky1CBkw)
+[![Mount & Blade: Warband running on a PS Vita](screenshots/main-menu.png)](https://youtu.be/6B75ky1CBkw)
 
-*Release trailer (YouTube)*
+*Click the image to watch the release trailer on YouTube.*
 
 [English](#english) | [Türkçe](#türkçe)
 
