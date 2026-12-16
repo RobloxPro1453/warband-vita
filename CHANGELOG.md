@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Release builds no longer run the test builds' performance counters and timers on every frame. Thanks to [RobloxPro1453](https://github.com/RobloxPro1453) (#1).
+
 ## v1.0
 
 First public release. An unofficial native PS Vita port of Mount & Blade: Warband, based on the

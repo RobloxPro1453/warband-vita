@@ -97,8 +97,8 @@ static const struct vtext_row vtext_rows[] = {
     { VT_HINT, "tr", "hint_12", NULL },
 
     /* ---------------- module strings (strings.txt ids), en ---------------- */
-    { VT_MOD, "en", "str_credits_1", "Mount&Blade: Warband^Copyright 2008-2014 Taleworlds Entertainment^^PS Vita port by ShadowKing" },
-    { VT_MOD, "tr", "str_credits_1", "Mount&Blade: Warband Copyright 2008-2010 Taleworlds Entertainment^^PS Vita portu: ShadowKing" },
+    { VT_MOD, "en", "str_credits_1", "Mount&Blade: Warband^Copyright 2008-2014 Taleworlds Entertainment^^PS Vita port by ShadowKing^Contributors: RobloxPro1453" },
+    { VT_MOD, "tr", "str_credits_1", "Mount&Blade: Warband Copyright 2008-2010 Taleworlds Entertainment^^PS Vita portu: ShadowKing^Katkıda bulunanlar: RobloxPro1453" },
     { VT_MOD, "en", "str_msg_battle_won", "Battle won! Press SELECT to leave..." },
     { VT_MOD, "en", "str_tutorial_map1", "You are now viewing the overland map. Move your cursor anywhere on the map with the left stick and press Cross to move your party to that location, enter the selected town, or pursue the selected party. Time will pause on the overland map if your party is not moving, waiting or resting. To wait anywhere simply press and hold down Circle." },
     { VT_MOD, "en", "str_tutorial_failed", "You have been beaten this time, but don't worry. Follow the instructions carefully and you'll do better next time. Press SELECT to return to the menu where you can retry this tutorial." },

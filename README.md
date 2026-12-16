@@ -390,6 +390,10 @@ SDK, the libraries, vitaGL with the port's patch, the installer metadata and the
   [MNBTool](https://github.com/remixer-dec/MNBTool).
 - **FFmpeg**: the installer's audio converter follows FFmpeg's resampler and IMA ADPCM arithmetic
   (LGPL 2.1 or later).
+
+**Contributors**
+
+- **[RobloxPro1453](https://github.com/RobloxPro1453)**: release build performance cleanup (#1).
 - **DejaVu fonts**: the installer font.
 - The libraries built into the port: zlib, libogg, libvorbis, Opus, libFLAC, libsndfile, mpg123,
   LAME, vitaShaRK, OpenSL ES for PS Vita and math-neon (see `THIRD_PARTY.md`).
@@ -691,6 +695,10 @@ Kaynak kodu derlemek için Linux (veya WSL) ve VitaSDK'nın **softfp** sürümü
 - **Vita3K** ekibi: Geliştirme sırasında kullanılan PS Vita emülatörü.
 - Teknik referans olarak incelenen, ancak kod kullanılmayan projeler: [WarbandRecomp](https://github.com/fallout666222/WarbandRecomp), [arm64-bridge-mnbw](https://github.com/phys-winner/arm64-bridge-mnbw) ve [MNBTool](https://github.com/remixer-dec/MNBTool).
 - **FFmpeg:** Kurulum sisteminin ses dönüştürücüsünde FFmpeg'in yeniden örnekleme (resampling) ve IMA ADPCM hesaplama yöntemleri esas alındı (LGPL 2.1 veya üzeri).
+
+**Katkıda bulunanlar**
+
+- **[RobloxPro1453](https://github.com/RobloxPro1453):** Yayın sürümünde performans temizliği (#1).
 - **DejaVu fonts:** Kurulum ekranında kullanılan yazı tipi.
 - Porta dahil edilen kütüphaneler: zlib, libogg, libvorbis, Opus, libFLAC, libsndfile, mpg123, LAME, vitaShaRK, OpenSL ES for PS Vita ve math-neon (bkz. `THIRD_PARTY.md`).
 
