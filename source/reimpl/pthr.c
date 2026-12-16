@@ -13,14 +13,18 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/error.h>
 #include <stdatomic.h>
 #include <stdint.h>
 
 #include "utils/utils.h"
 #include "utils/logger.h"
 #include "portlock.h"
+#include "reimpl/pthr_once.h"
+#include "reimpl/pthr_sem_time.h"
 
 
 #define BIONIC_PTHREAD_COND_INITIALIZER              0
@@ -554,11 +558,17 @@ pthread_t pthread_self_soloader()
     return pthread_self();
 }
 
+static void pthr_once_idle(void) {
+    sceKernelDelayThread(100);
+}
+
 int pthread_once_soloader(volatile int *once_control, void (*init_routine)(void)) {
     if (!once_control || !init_routine)
         return -1;
-    if (__sync_lock_test_and_set(once_control, 1) == 0)
+    if (pthr_once_claim((int *)once_control, pthr_once_idle)) {
         (*init_routine)();
+        pthr_once_finish((int *)once_control);
+    }
     return 0;
 }
 
@@ -610,23 +620,43 @@ int sem_post_soloader (int * uid) {
 }
 
 int sem_timedwait_soloader (int * uid, const struct timespec * abstime) {
-    uint timeout = 1000;
-    if (sceKernelWaitSema(*uid, 1, &timeout) >= 0)
-        return 0;
-    if (!abstime) return -1;
-    long long now = (long long) current_timestamp_ms() * 1000; // us
-    long long _timeout = abstime->tv_sec * 1000 * 1000 + abstime->tv_nsec / 1000; // us
-    if (_timeout-now >= 0) return -1;
-    uint timeout_real = _timeout - now;
-    if (sceKernelWaitSema(*uid, 1, &timeout_real) < 0)
+    if (!uid || !abstime) {
+        errno = EINVAL;
         return -1;
-    return 0;
+    }
+    int64_t now = (int64_t)current_timestamp_ms() * 1000; // us
+    int64_t rem = pthr_sem_remaining_us((int64_t)abstime->tv_sec, (int64_t)abstime->tv_nsec, now);
+    if (rem <= 0) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    for (;;) {
+        uint timeout = rem > 0xFFFFFFFFLL ? 0xFFFFFFFFu : (uint)rem;
+        int ret = sceKernelWaitSema(*uid, 1, &timeout);
+        if (ret >= 0)
+            return 0;
+        if (ret != SCE_KERNEL_ERROR_WAIT_TIMEOUT) {
+            errno = EINVAL;
+            return -1;
+        }
+        now = (int64_t)current_timestamp_ms() * 1000;
+        rem = pthr_sem_remaining_us((int64_t)abstime->tv_sec, (int64_t)abstime->tv_nsec, now);
+        if (rem <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+    }
 }
 
 int sem_trywait_soloader (int * uid) {
-    uint timeout = 1000;
-    if (sceKernelWaitSema(*uid, 1, &timeout) < 0)
+    if (!uid) {
+        errno = EINVAL;
         return -1;
+    }
+    if (sceKernelPollSema(*uid, 1) < 0) {
+        errno = EAGAIN;
+        return -1;
+    }
     return 0;
 }
 
