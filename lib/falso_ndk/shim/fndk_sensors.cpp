@@ -31,8 +31,11 @@ int fndk_sensors_poll(SceSize args, void * argp) {
         ASensor* sensors[ASENSOR_COUNT_MAX];
         ASensorEventQueue_getEnabledSensors(sensorEventQueue, sensors);
 
-        SceMotionSensorState sensor;
-        sceMotionGetSensorState(&sensor, 1);
+        SceMotionSensorState sensor = {};
+        if (sceMotionGetSensorState(&sensor, 1) <= 0) {
+            sceKernelDelayThread(15000);
+            continue;
+        }
 
         for (auto * s : sensors) {
             if (!s) break;
