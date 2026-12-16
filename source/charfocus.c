@@ -245,6 +245,12 @@ static int check_hook(uint8_t *w, float dt) {
 #define PW_ACTION   0x1dc
 static int (*pcheck_orig)(uint8_t *w, float dt);
 static uint8_t *p_last;
+static uint8_t *pkeys;        /* rgl_keys: cur[256] ints, prev[256] at +0x400 */
+#define PK_PREV     256
+#define PK_Y        100
+#define PW_SEL_SIDE 0x4274
+#define PW_SEL_TYPE 0x4278
+#define PW_SEL_ROW  0x427c
 
 static int pcheck_hook(uint8_t *w, float dt) {
     uint8_t *act = *(uint8_t **)(w + PW_ACTION);
@@ -256,7 +262,24 @@ static int pcheck_hook(uint8_t *w, float dt) {
             sceClibPrintf("[partyfocus] middle column starts at %s\n", want == act ? "action button" : "Done");
         p_last = want;
     }
-    return pcheck_orig(w, dt);
+    /* Triangle (rgl_keys slot 100, BUTTON_Y; Party_window has no use for it) = the action button
+     * with Ctrl held, which the engine's own handler (0x2ebec8) turns into "the whole stack": it
+     * still checks the party/prisoner limit, the game script and the hire cost per unit. Skipped
+     * while Ctrl is already down (SELECT cheats). Ctrl is slot 0 = left mouse: set cur and prev
+     * together and clear them together, so there is never a press or release edge. */
+    int *k = (int *)pkeys;
+    int whole = k && k[PK_Y] && !k[PK_PREV + PK_Y] && !k[0] && shown(act)
+             && *(int *)(w + PW_SEL_ROW) >= 0;
+    if (whole) {
+        k[0] = k[PK_PREV] = 1;
+        *(uint32_t *)(act + WD_EV) |= EV_CLICK;
+        sceClibPrintf("[partyfocus] Triangle: whole stack (side %d, type %d, row %d)\n",
+                      *(int *)(w + PW_SEL_SIDE), *(int *)(w + PW_SEL_TYPE), *(int *)(w + PW_SEL_ROW));
+    }
+    int ret = pcheck_orig(w, dt);
+    if (whole)
+        k[0] = k[PK_PREV] = 0;
+    return ret;
 }
 
 void charfocus_patch(void) {
@@ -270,6 +293,7 @@ void charfocus_patch(void) {
     check_orig = (void *)make_trampoline(chk, (uintptr_t)&check_hook, cx);
     sceClibPrintf("[charfocus] %s\n", check_orig ? "on" : "OFF");
     uintptr_t pchk = so_symbol(&so_mod, "_ZN12Party_window5checkEf");          /* 0x2eb778 */
+    pkeys = (uint8_t *)so_symbol(&so_mod, "rgl_keys");                         /* 0x44faa8 */
     static const uint32_t px[2] = { 0xE92D4FF0, 0xE24DDF65 }; /* push {r4-fp,lr}; sub sp, #0x194 */
     if (pchk)
         pcheck_orig = (void *)make_trampoline(pchk, (uintptr_t)&pcheck_hook, px);

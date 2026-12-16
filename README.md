@@ -189,6 +189,7 @@ All physical buttons, no on-screen buttons.
 | SELECT + Circle on the world map | Bring the camera back to your party (it follows the party again) |
 | Circle twice quickly on the world map | Keep waiting without holding Circle: time keeps flowing until you press any button |
 | Cross on a save (Load Game) | Load it. Square selects a save without loading it, for Delete |
+| Triangle on a party screen (after a battle, garrison, hiring) | Moves the whole stack of the selected troop. Cross moves one |
 | Hold L + R at launch | Repair the installation |
 
 The game's Options > Controls screen shows the layout with Vita buttons.
@@ -549,6 +550,7 @@ Oyunu tamamen PS Vita'nın fiziksel tuşlarıyla oynayabilirsiniz. Ekranda sanal
 | Dünya haritasında SELECT + Daire | Kamerayı tekrar birliğinize odaklar ve birliğinizi takip etmeye başlar. |
 | Dünya haritasında Daire'ye hızlıca iki kez basmak | Daire'yi basılı tutmadan beklemeye devam eder. Herhangi bir tuşa basana kadar zaman akar. |
 | Kayıt yükleme ekranında Çarpı | Seçili kaydı yükler. Kaydı silmek için yüklemeden seçmek istediğinizde Kare tuşunu kullanın. |
+| Birlik ekranında Üçgen (savaş sonrası, garnizon, asker kiralama) | Seçili askerin tamamını tek seferde taşır. Çarpı tek tek taşır. |
 | Oyun açılırken L + R (basılı tutun) | Kurulumu onarır. |
 
 Oyunun Seçenekler > Kontroller (Controls) ekranında PS Vita için hazırlanan kontrol şemasını görebilirsiniz.
