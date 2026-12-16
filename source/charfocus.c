@@ -236,6 +236,29 @@ static int check_hook(uint8_t *w, float dt) {
     return ret;
 }
 
+/* Party_window (post-battle troops/prisoners, hiring, garrison): activate() makes Done (+0x1bc)
+ * the first widget of layer 1, the middle column, so L/R into it always lands on Done. Point
+ * that layer at the action button (+0x1dc: Take / Give / Hire ...) while it is shown and enabled,
+ * else back at Done. The engine's own L/R code then moves there and highlights it. */
+#define PW_L1_FIRST 0x190
+#define PW_DONE     0x1bc
+#define PW_ACTION   0x1dc
+static int (*pcheck_orig)(uint8_t *w, float dt);
+static uint8_t *p_last;
+
+static int pcheck_hook(uint8_t *w, float dt) {
+    uint8_t *act = *(uint8_t **)(w + PW_ACTION);
+    uint8_t *done = *(uint8_t **)(w + PW_DONE);
+    uint8_t *want = shown(act) ? act : done;
+    if (want && *(uint8_t **)(w + PW_L1_FIRST) != want) {
+        *(uint8_t **)(w + PW_L1_FIRST) = want;
+        if (want != p_last)
+            sceClibPrintf("[partyfocus] middle column starts at %s\n", want == act ? "action button" : "Done");
+        p_last = want;
+    }
+    return pcheck_orig(w, dt);
+}
+
 void charfocus_patch(void) {
     cur_game_p = (uint8_t **)so_symbol(&so_mod, "cur_game");                  /* 0x7b1904 */
     uintptr_t chk = so_symbol(&so_mod, "_ZN16Character_window5checkEf");      /* 0x2ba560 */
@@ -246,4 +269,9 @@ void charfocus_patch(void) {
     static const uint32_t cx[2] = { 0xE92D4FF0, 0xED2D8B02 }; /* push {r4-fp,lr}; vpush {d8} */
     check_orig = (void *)make_trampoline(chk, (uintptr_t)&check_hook, cx);
     sceClibPrintf("[charfocus] %s\n", check_orig ? "on" : "OFF");
+    uintptr_t pchk = so_symbol(&so_mod, "_ZN12Party_window5checkEf");          /* 0x2eb778 */
+    static const uint32_t px[2] = { 0xE92D4FF0, 0xE24DDF65 }; /* push {r4-fp,lr}; sub sp, #0x194 */
+    if (pchk)
+        pcheck_orig = (void *)make_trampoline(pchk, (uintptr_t)&pcheck_hook, px);
+    sceClibPrintf("[partyfocus] %s\n", pcheck_orig ? "on" : "OFF");
 }

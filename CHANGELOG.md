@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Party screens (after a battle, garrison, hiring): L/R into the middle column now lands on the action button (Take, Give, Hire...) instead of Done.
 - Fixed a crash on the Character screen after using the level cheat many times: the cheat now stops at level 62 (past level 63 the game ran off its level table).
 - Automatic character shadows now also turn off when short frame rate dips keep coming, not only after 5 s of low fps in a row. Thanks to u/imtru9989 for the measurements.
 - Release builds no longer run the test builds' performance counters and timers on every frame. Thanks to [RobloxPro1453](https://github.com/RobloxPro1453) (#1).
