@@ -312,7 +312,11 @@ if (VITAGL_NPROC EQUAL 0)
   set(VITAGL_NPROC 4)
 endif()
 
+# The objects are shared by every build dir: the configure-time check above is not enough when another
+# build dir rebuilt them with other flags since, so the flags are compared again on every build.
 add_custom_target(vitaGL_build
+                  COMMAND ${CMAKE_COMMAND} -DVITAGL_DIR=${VITAGL_DIR} "-DVITAGL_MAKE_FLAGS=${VITAGL_MAKE_FLAGS}"
+                          -P ${CMAKE_SOURCE_DIR}/extras/cmake/vitagl_flags_check.cmake
                   COMMAND make -C ${VITAGL_DIR} -j2 ${VITAGL_MAKE_ARGS}
                   BYPRODUCTS ${VITAGL_LIB}
                   COMMENT "Building VitaGL"
