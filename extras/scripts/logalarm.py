@@ -621,6 +621,9 @@ def main():
         print(f"result: NOLOG ({a.log} missing or empty)")
         return 3
     sessions, ends_clean, tail = read_sessions(a.log)
+    if not sessions:
+        print(f"result: NOLOG ({a.log} has no timestamped log lines)")
+        return 3
     sess = sessions[-1]
     state = {}
     if a.state and os.path.exists(a.state):
