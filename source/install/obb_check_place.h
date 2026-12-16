@@ -15,7 +15,9 @@
  * CRC32 of every metadata region obbio's FAT parser reads (boot sector, reserved sectors, FAT #1,
  * FAT16 root, every folder cluster run, footer: main 897 KB in 45 regions, patch 319 KB in 112).
  * With them equal, obbio builds the manifest's index on the device. File contents are checked by
- * the steps that read them (obbman.h). OBB_PLACE_FULL adds the whole-file CRC32 (826 MB).
+ * the steps that read them (obbman.h). OBB_PLACE_FULL adds the whole-file CRC32 (826 MB, about
+ * 30-60 s on the card); the installer's install and repair paths pass it, so corruption outside
+ * the metadata regions is detected there. OBB_PLACE_DRYRUN checks and reports without moving.
  *
  * Placement: a good file already in obbio's first place stays (e.g. a device set up before the installer: OBBs in
  * ux0:data/warband/, extracted main/ and patch/ trees next to them; folders are never touched).

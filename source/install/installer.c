@@ -1,6 +1,8 @@
 /* installer.c - first-run installer: decision, input search, checks, the two lanes of steps,
  * the music phase and the screens. See installer.h. */
 #include "installer.h"
+#include "inststamp.h"
+#include <sha1/sha1.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,7 +48,6 @@
 #define STAMP DD "install.ok"
 #define RUNMARK DD "install.run"
 #define ASKMARK DD "install.ask" /* the delete question is still to come: "<APK path>\n<zip path>\n" */
-#define STAMP_FMT "WBINST 1"
 #define FIRST_RUN_MB 200u /* the first game run: meshcache ~152 MB, shader cache, vtext */
 
 #define LOG(...) sceClibPrintf("[inst] " __VA_ARGS__)
@@ -202,6 +203,51 @@ static int64_t file_size(const char *p) {
     return st.st_size;
 }
 
+static void sha1_hex_buf(const void *data, size_t n, char hex[41]) {
+    static const char hx[] = "0123456789abcdef";
+    uint8_t h[20];
+    SHA1_CTX c;
+    sha1_init(&c);
+    sha1_update(&c, (const uint8_t *)data, n);
+    sha1_final(&c, h);
+    for (int i = 0; i < 20; i++) {
+        hex[i * 2] = hx[h[i] >> 4];
+        hex[i * 2 + 1] = hx[h[i] & 15];
+    }
+    hex[40] = 0;
+}
+
+/* SHA-1 of a file as 40 lowercase hex characters, streamed in small blocks (the two libraries
+ * are 4 MB + 1 MB and the installer heap should stay small). 0 ok, -1 open/read error. */
+static int file_sha1_hex(const char *path, char hex[41]) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0)
+        return -1;
+    uint8_t buf[16384];
+    uint8_t h[20];
+    SHA1_CTX c;
+    sha1_init(&c);
+    for (;;) {
+        int r = sceIoRead(fd, buf, sizeof(buf));
+        if (r < 0) {
+            sceIoClose(fd);
+            return -1;
+        }
+        if (r == 0)
+            break;
+        sha1_update(&c, buf, (size_t)r);
+    }
+    sceIoClose(fd);
+    sha1_final(&c, h);
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 20; i++) {
+        hex[i * 2] = hx[h[i] >> 4];
+        hex[i * 2 + 1] = hx[h[i] & 15];
+    }
+    hex[40] = 0;
+    return 0;
+}
+
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide(); }
 
 static void fmt_time(char *b, size_t n, uint32_t s) {
@@ -246,6 +292,7 @@ typedef struct { uint8_t cls; uint32_t size; const char *path; } exp_row;
 static exp_row *ex;
 static int ex_n;
 static char *ex_text;
+static char ex_sha1[41]; /* SHA-1 of the expect.txt bytes as shipped (set by exp_load) */
 
 static int exp_load(void) {
     if (ex)
@@ -264,6 +311,7 @@ static int exp_load(void) {
     if (r != sz)
         goto bad;
     ex_text[sz] = 0;
+    sha1_hex_buf(ex_text, (size_t)sz, ex_sha1); /* before strtok_r modifies the text */
     int lines = 0;
     for (char *p = ex_text; *p; p++)
         lines += *p == '\n';
@@ -306,6 +354,7 @@ bad:
     ex = NULL;
     ex_text = NULL;
     ex_n = 0;
+    ex_sha1[0] = 0;
     return -2;
 }
 
@@ -315,6 +364,7 @@ static void exp_free(void) {
     ex = NULL;
     ex_text = NULL;
     ex_n = 0;
+    ex_sha1[0] = 0;
 }
 
 /* one folder listing: names and sizes, sorted case-insensitively */
@@ -421,39 +471,93 @@ static void exp_log(const char *why, const exp_state *s) {
 }
 
 /* ---------------------------------------------------------------------------------------------- */
-/* install.ok                                                                                     */
-static int stamp_read(int *music) {
-    char b[256] = { 0 };
-    SceUID fd = sceIoOpen(STAMP, SCE_O_RDONLY, 0);
-    if (fd < 0)
+/* install.ok (WBINST 2; format and matching rules in inststamp.h).
+ * The stamp is only trusted after checking the shipped expect.txt hash and the actual SHA-1 of
+ * both libraries, so a same-size byte change in either library, or an expect.txt from another
+ * VPK, sends the boot through the repair path instead of being accepted. A WBINST 1 stamp (sizes
+ * only) is reported as legacy and migrated by installer_boot() after the libraries and generated
+ * files have been verified. */
+enum { STAMP_NONE = 0, STAMP_OK = 1, STAMP_LEGACY = 2, STAMP_MISMATCH = 3 };
+
+/* the SHA-1 of the shipped expect.txt, loading it if needed; 0 when it cannot be loaded. */
+static int expect_file_sha1(char hex[41]) {
+    if (exp_load() < 0 || !ex_sha1[0])
         return 0;
-    sceIoRead(fd, b, sizeof(b) - 1);
-    sceIoClose(fd);
-    unsigned a = 0, f = 0;
-    int m = -1;
-    if (strncmp(b, STAMP_FMT "\n", sizeof(STAMP_FMT)))
-        return 0;
-    const char *p = strstr(b, "\nso ");
-    if (!p || sscanf(p + 4, "%u %u", &a, &f) != 2)
-        return 0;
-    p = strstr(b, "\nmusic ");
-    if (!p || sscanf(p + 7, "%d", &m) != 1)
-        return 0;
-    /* the fingerprint: both libraries still have the sizes they had when the stamp was written */
-    if (file_size(DD "libMBExpMobile.so") != (int64_t)a || file_size(DD "libfmodex.so") != (int64_t)f)
-        return 0;
-    *music = m;
+    memcpy(hex, ex_sha1, 41);
     return 1;
 }
 
-static void stamp_write(int music, const char *via) {
+static int stamp_read(int *music) {
+    char b[512] = { 0 };
+    SceUID fd = sceIoOpen(STAMP, SCE_O_RDONLY, 0);
+    if (fd < 0)
+        return STAMP_NONE;
+    int n = sceIoRead(fd, b, sizeof(b) - 1);
+    char extra;
+    int more = n > 0 ? sceIoRead(fd, &extra, 1) : 0;
+    sceIoClose(fd);
+    if (n <= 0 || more != 0) {
+        LOG("install.ok: %s, verifying\n", n <= 0 ? "empty or unreadable" : "too large");
+        return STAMP_MISMATCH;
+    }
+    inst_stamp st;
+    if (inst_stamp_parse(b, &st) != st.version) {
+        LOG("install.ok: malformed, verifying\n");
+        return STAMP_MISMATCH;
+    }
+    long long sizes[2] = { file_size(DD "libMBExpMobile.so"), file_size(DD "libfmodex.so") };
+    char hex[2][41] = { { 0 } };
+    int have_hex = file_sha1_hex(DD "libMBExpMobile.so", hex[0]) == 0 && file_sha1_hex(DD "libfmodex.so", hex[1]) == 0;
+    char exp[41] = { 0 };
+    int have_exp = expect_file_sha1(exp);
+    const char (*sh)[41] = (const char (*)[41])hex;
+    int chk = (st.version == 1 ? have_hex : have_hex && have_exp) ? inst_stamp_check(&st, exp, sizes, sh)
+                                                                  : INST_STAMP_MISMATCH;
+    if (chk == INST_STAMP_MISMATCH) {
+        if (st.version == 1)
+            LOG("install.ok: WBINST 1 sizes differ from the libraries on the card, verifying\n");
+        else if (!have_hex)
+            LOG("install.ok: cannot read both libraries, verifying\n");
+        else if (!have_exp)
+            LOG("install.ok: expect.txt missing or unreadable, verifying\n");
+        else if (st.so_size[0] != sizes[0] || st.so_size[1] != sizes[1])
+            LOG("install.ok: library size differs, verifying\n");
+        else if (!inst_stamp_hex_eq(st.expect_sha1, exp))
+            LOG("install.ok: expect.txt differs from the stamped one, verifying\n");
+        else
+            LOG("install.ok: library SHA-1 differs, verifying\n");
+        return STAMP_MISMATCH;
+    }
+    *music = st.music;
+    if (chk == INST_STAMP_LEGACY)
+        return STAMP_LEGACY;
+    return STAMP_OK;
+}
+
+static int stamp_write(int music, const char *via) {
+    inst_stamp st;
+    memset(&st, 0, sizeof(st));
+    st.version = 2;
+    st.music = music;
+    snprintf(st.via, sizeof(st.via), "%s", via ? via : "none");
+    if (!expect_file_sha1(st.expect_sha1)) {
+        LOG("cannot hash expect.txt for install.ok\n");
+        return -1;
+    }
+    st.so_size[0] = file_size(DD "libMBExpMobile.so");
+    st.so_size[1] = file_size(DD "libfmodex.so");
+    if (st.so_size[0] < 0 || st.so_size[1] < 0 || file_sha1_hex(DD "libMBExpMobile.so", st.so_sha1[0]) < 0 ||
+        file_sha1_hex(DD "libfmodex.so", st.so_sha1[1]) < 0) {
+        LOG("cannot hash the libraries for install.ok\n");
+        return -1;
+    }
     char b[256];
-    snprintf(b, sizeof(b), STAMP_FMT "\nso %lld %lld\nmusic %d\nvia %s\n", (long long)file_size(DD "libMBExpMobile.so"),
-             (long long)file_size(DD "libfmodex.so"), music, via);
-    if (write_text(STAMP, b) < 0)
+    if (inst_stamp_format(b, sizeof(b), &st) < 0 || write_text(STAMP, b) < 0) {
         LOG("cannot write install.ok\n");
-    else
-        LOG("install.ok written (music %d, %s)\n", music, via);
+        return -1;
+    }
+    LOG("install.ok written (WBINST 2, music %d, %s)\n", music, st.via);
+    return 0;
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -949,8 +1053,29 @@ static int load_manifest(char *err, size_t n) {
     return r;
 }
 
-/* the OBBs: check and put them where obbio opens them; have_obb + obb_path[] */
-static int place_obbs(obb_place_result *res, char *err, size_t errn) {
+/* progress screen for the full OBB CRC32 pass (install/repair): the scan reads both OBBs
+ * (826 MB, about 30-60 s on the card), so it redraws a bar while it runs. */
+static int obb_prog_cb(const inst_ctx *ctx, const char *step, uint64_t done, uint64_t total) {
+    (void)ctx;
+    (void)step;
+    static uint64_t last;
+    uint64_t t = now_us();
+    if (last && t - last < 250 * 1000 && done != total)
+        return port_quit_requested;
+    last = t;
+    float f = total ? (float)((double)done / (double)total) : 0.f;
+    draw_header(T_SUB);
+    ui_text(32, 160, UI_BODY, COL_DIM, T(T_CHECKING));
+    draw_bar(220, f, T(L_OBB), NULL);
+    ui_present();
+    power_tick();
+    return port_quit_requested;
+}
+
+/* the OBBs: check and put them where obbio opens them; have_obb + obb_path[].
+ * full: OBB_PLACE_FULL, the whole-file CRC32 of both OBBs (install and repair paths); the
+ * extracted-from-zip path passes 0 because those bytes were just written and CRC-checked. */
+static int place_obbs(obb_place_result *res, char *err, size_t errn, unsigned full) {
     inst_ctx c;
     memset(&c, 0, sizeof(c));
     c.data_dir = DD;
@@ -960,9 +1085,11 @@ static int place_obbs(obb_place_result *res, char *err, size_t errn) {
     err[0] = 0;
     have_obb = 0;
     uint64_t t0 = now_us();
-    int r = inst_obb_check_place_ex(&c, NULL, 0, &M, res);
-    LOG("OBB check: %s in %u ms (main %d, patch %d)%s%s\n", inst_strerror(r), (unsigned)((now_us() - t0) / 1000),
-        res->status[0], res->status[1], err[0] ? ": " : "", err);
+    unsigned flags = full ? OBB_PLACE_FULL : 0;
+    int r = inst_obb_check_place_ex(&c, flags ? obb_prog_cb : NULL, flags, &M, res);
+    LOG("OBB check%s: %s in %u ms (main %d, patch %d, %llu bytes read)%s%s\n", flags ? " (full CRC32)" : "",
+        inst_strerror(r), (unsigned)((now_us() - t0) / 1000), res->status[0], res->status[1],
+        (unsigned long long)res->bytes_read, err[0] ? ": " : "", err);
     if (r >= 0 && obb_locate(&c, &M, OBB_MAIN, obb_path[0], sizeof(obb_path[0])) == 0 &&
         obb_locate(&c, &M, OBB_PATCH, obb_path[1], sizeof(obb_path[1])) == 0) {
         have_obb = 1;
@@ -1272,7 +1399,7 @@ static int unzip_phase(obb_place_result *obbres, char *err, size_t errn) {
     }
     zip_used = 1;
     memset(obbres, 0, sizeof(*obbres));
-    place_obbs(obbres, err, errn);
+    place_obbs(obbres, err, errn, 0);
     if (!have_obb) { /* written with the right CRC32 but not usable: the card? */
         fail_screen(T(E_OBB_BAD), T(E_OBB_BAD_B));
         return 1;
@@ -1321,7 +1448,11 @@ static int full_install_once(int repair) {
             continue;
         }
         memset(&obbres, 0, sizeof(obbres));
-        r = place_obbs(&obbres, err, sizeof(err));
+        /* full CRC32 of both OBBs on install/repair: detects corruption outside the manifest's
+         * metadata regions, which only OBB_PLACE_FULL covers */
+        r = place_obbs(&obbres, err, sizeof(err), 1);
+        if (port_quit_requested)
+            quit_now();
         /* an OBB that is not in place may come from a zip (only if every missing one does) */
         inst_ctx zc;
         memset(&zc, 0, sizeof(zc));
@@ -1565,7 +1696,35 @@ void installer_boot(void) {
     uint32_t held = pad_now();
     int repair = (held & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER)) == (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER) ||
                  port_flag("install_repair");
-    int music = -1, stamped = stamp_read(&music);
+    int music = -1;
+    int sr = stamp_read(&music);
+    int stamped = sr == STAMP_OK;
+    int stale = sr == STAMP_MISMATCH; /* install.ok present but differs from the files on the card */
+    /* WBINST 1 only recorded the library sizes. Verify the real libraries (expected SHA-1) and the
+     * generated outputs (expect.txt sizes) before rewriting the stamp; if anything differs, take
+     * the repair path so the libraries are checked against the APK and missing outputs rebuilt. */
+    if (sr == STAMP_LEGACY) {
+        exp_state lst;
+        int exp_ok = exp_load() == 0;
+        if (exp_ok)
+            exp_scan(&lst);
+        int libs_ok = inst_so_libs_done(DD);
+        int obb_here = obbs_present();
+        int out_ok = exp_ok && essential_done(&lst) && cls_done(&lst, C_GLYPH) &&
+                     (!obb_here || cls_done(&lst, C_PACK)) && (!music || cls_done(&lst, C_MUS));
+        if (libs_ok && out_ok) {
+            LOG("install.ok: WBINST 1 verified (libraries and outputs), migrating\n");
+            stamped = 1;
+            stamp_write(music, "migrated"); /* a failed write leaves WBINST 1 valid for the next boot */
+        } else {
+            LOG("install.ok: WBINST 1 is stale (libraries %s, outputs %s), repairing\n", libs_ok ? "ok" : "differ",
+                out_ok ? "ok" : "differ");
+            stale = 1;
+            repair = 1;
+        }
+    }
+    if (stale && !repair)
+        repair = 1;
     SceIoStat rst;
     int running = sceIoGetstat(RUNMARK, &rst) >= 0;
     /* test switch: an installed set converts all music again, once */
@@ -1599,13 +1758,19 @@ void installer_boot(void) {
         exp_scan(&st);
         exp_log("no install.ok", &st);
         if (essential_done(&st)) {
-            stamp_write(1, "existing");
-            LOG("existing complete set accepted in %u ms (packs %u/%u, vglyph %u/%u: missing ones are optional)\n",
-                (unsigned)((now_us() - t0) / 1000), st.ok[C_PACK], st.n[C_PACK], st.ok[C_GLYPH], st.n[C_GLYPH]);
-            exp_free();
-            if (!shaders_needed())
-                return;
-            shaders_only = 1;
+            if (!inst_so_libs_done(DD)) {
+                /* sizes alone do not make an installed set: let the full install check the
+                 * libraries against the APK (so_libs rewrites a damaged one) */
+                LOG("no install.ok: library SHA-1 differs from the expected engine, full install\n");
+            } else {
+                stamp_write(1, "existing");
+                LOG("existing complete set accepted in %u ms (packs %u/%u, vglyph %u/%u: missing ones are optional)\n",
+                    (unsigned)((now_us() - t0) / 1000), st.ok[C_PACK], st.n[C_PACK], st.ok[C_GLYPH], st.n[C_GLYPH]);
+                exp_free();
+                if (!shaders_needed())
+                    return;
+                shaders_only = 1;
+            }
         }
     }
     scePowerSetArmClockFrequency(444);
@@ -1662,7 +1827,8 @@ void installer_boot(void) {
         }
         ask_delete(); /* the game was closed before the question came */
     } else {
-        LOG("installer: %s\n", repair ? "repair (L+R)" : running ? "resuming (install.run)"
+        LOG("installer: %s\n", stale ? "repair (install.ok changed or invalid)" : repair ? "repair (L+R)"
+                                 : running ? "resuming (install.run)"
                                  : obb_gone ? "OBBs missing (install.ok)" : "first install");
         full_install(repair);
     }
