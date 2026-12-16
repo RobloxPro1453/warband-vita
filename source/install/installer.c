@@ -1,6 +1,7 @@
 /* installer.c - first-run installer: decision, input search, checks, the two lanes of steps,
  * the music phase and the screens. See installer.h. */
 #include "installer.h"
+#include "askpath.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1178,17 +1179,11 @@ static void ask_delete(void) {
     sceIoRead(fd, b, sizeof(b) - 1);
     sceIoClose(fd);
     sceIoRemove(ASKMARK);
-    const char *ap = b, *zp = "";
-    char *nl = strchr(b, '\n');
-    if (nl) {
-        *nl = 0;
-        zp = nl + 1;
-        if ((nl = strchr(nl + 1, '\n')))
-            *nl = 0;
-    }
-    if (!ap[0] || file_size(ap) < 0)
+    const char *ap = NULL, *zp = NULL;
+    inst_ask_parse(b, DD, &ap, &zp);
+    if (ap && file_size(ap) < 0)
         ap = NULL;
-    if (!zp[0] || file_size(zp) < 0)
+    if (zp && file_size(zp) < 0)
         zp = NULL;
     if (!ap && !zp)
         return;
