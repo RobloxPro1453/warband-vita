@@ -75,6 +75,7 @@ static void cheat_msg(const char *en, const char *tr) {
     sceClibPrintf("[cheatmsg] %s\n", t);
 }
 
+int charfocus_level_capped(int *level); /* charfocus.c: Character screen at the level cap */
 extern volatile int *fndk_cheat_ptr;       /* fndk_controls.cpp: rgl_config+0xC4, NULL = off */
 extern volatile uint32_t fndk_cheat_req;   /* SCE_CTRL_* bits pressed with SELECT */
 extern volatile int fndk_cheat_cross;      /* SELECT + Cross held */
@@ -226,13 +227,19 @@ void cheat_tick(uint8_t *k) {
         for (unsigned i = 0; i < sizeof(b) / sizeof(b[0]); i++) {
             if (!(req & b[i].bit))
                 continue;
-            int n0 = q_n;
+            int n0 = q_n, cap_lv = 0;
             switch (b[i].bit) {
             case SCE_CTRL_SQUARE:
                 if (ctx == CX_BATTLE) { push(&st_heal, b[i].name); push(&st_heal_horse, b[i].name); }
                 else if (ctx == CX_OTHER) push(&st_x, b[i].name);
                 break;
             case SCE_CTRL_TRIANGLE:
+                if (ctx == CX_OTHER && charfocus_level_capped(&cap_lv)) {
+                    /* past level 63 the engine runs off its level table (charfocus.c) */
+                    sceClibPrintf("[cheat] other SELECT+%s: level %d, cap reached, no level up\n", b[i].name, cap_lv);
+                    cheat_msg("Cheat: maximum level reached", "Hile: en yüksek seviyeye ulaşıldı");
+                    break;
+                }
                 push(ctx == CX_MAP ? &st_t : ctx == CX_BATTLE ? &st_ko_all : &st_l, b[i].name);
                 break;
             case SCE_CTRL_CIRCLE:

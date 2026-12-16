@@ -84,6 +84,28 @@ static int *points(uint8_t *w) {
     return (int *)(troops + idx * TROOP_SIZE + TR_POINTS);
 }
 
+/* Level cap for the level cheat (cheat.c, SELECT + Triangle on the Character screen). The engine's
+ * level table (0x3b2b80) has 64 entries, the last (level 63) at 2050460000 XP. The cheat adds XP until
+ * the next level's entry; past level 63 the engine reads beyond the table and the level runs away (a
+ * test reached 1743 with 2050462692 XP) and the Character screen later crashed (Data abort in
+ * Character_window::check, 2026-12-16). cheat.c asks here and gives no level past CHAR_LEVEL_CAP.
+ * Troop level: +0x2c8 (Character_window::check 0x2bc040). */
+#define TR_LEVEL     0x2c8
+#define CHAR_LEVEL_CAP 62
+static uint8_t *last_w;      /* Character window seen by the last check() */
+static uint32_t last_t;      /* sceKernelGetProcessTimeLow of that check() */
+int charfocus_level_capped(int *level) {
+    if (!last_w || sceKernelGetProcessTimeLow() - last_t > 500000)
+        return 0; /* no Character screen open */
+    int *p = points(last_w);
+    if (!p)
+        return 0;
+    int lv = *(int *)((uint8_t *)p - TR_POINTS + TR_LEVEL);
+    if (level)
+        *level = lv;
+    return lv >= CHAR_LEVEL_CAP;
+}
+
 /* points of group g: attribute, skill, weapon */
 static int gpts(const int *p, int g) { return g == G_ATTR ? p[1] : g == G_SKILL ? p[0] : p[2]; }
 
@@ -139,6 +161,8 @@ static void kind(uint8_t *w, const uint8_t *c, char *out, int n) {
 }
 
 static int check_hook(uint8_t *w, float dt) {
+    last_w = w;
+    last_t = sceKernelGetProcessTimeLow();
     int *p = points(w);
     int before[G_N] = { 0, 0, 0 };
     uint8_t *f0 = *(uint8_t **)(w + CW_FOCUS);
