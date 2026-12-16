@@ -38,12 +38,15 @@ and `c48_host/` are the developer's tests. They compile parts of `source/` on Li
 the results with known outputs. They are kept for reference and are not needed to build or use
 the port.
 
-- Some only need your own game files or nothing at all: `saveasync_test.sh`, `c48_test.sh`,
-  `c48_enghot_test.sh`, `nativescr_test.sh`, `nativescr_plant.sh` (your `Modules/Native`),
+- Need none of your own game files: `saveasync_test.sh`, `c48_enghot_test.sh`,
+  `c81_trk_test.sh`, `fndk_controls_math_test.sh`, `install_ask_path_test.sh`,
+  `logger_format_test.sh`, `logalarm_test.py`, `pthread_once_test.sh`, `pthr_sem_time_test.sh`
+  and `errno_table_test.sh`. `release_hotpath_check.sh` needs no game files either: with VITASDK
+  and the patched vitaGL headers it compiles the GL and perfgame wrappers for both configurations
+  and checks that RELEASE drops the measurement-only code while the test build keeps it.
+- Need the patched vitaGL source tree (BUILDING step 4, or `VITAGL_DIR`): `c48_test.sh`.
+- Need your own game files: `nativescr_test.sh`, `nativescr_plant.sh` (your `Modules/Native`),
   `obbio_test.c`, `obb_check_place_test.c` and `inst_obbzip_test.sh` (your OBB files).
-  `release_hotpath_check.sh` needs no game files either: with VITASDK and the patched vitaGL
-  headers it compiles the GL and perfgame wrappers for both configurations and checks that
-  RELEASE drops the measurement-only code while the test build keeps it.
 - The other `inst_*_test.sh` scripts and `menutex_test.sh` compare against reference outputs made
   on the developer's machine (files checked by md5). Without those files they cannot run as
   written.
