@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v1.0.1
+
+Install the new `warband.vpk` over v1.0 with VitaShell. Your game data and saves stay.
 
 - Optional L2/R2 grip support: with an empty `reartouch` file in `ux0:data/warband/`, a touch on the upper-left / upper-right of the rear panel in battle switches to the next shield / next weapon (like SELECT + L / R). Off by default.
 - Party screens (after a battle, garrison, hiring): L/R into the middle column now lands on the action button (Take, Give, Hire...) instead of Done.
@@ -8,6 +10,7 @@
 - Loot screens (after a battle, chests): with the cursor on the loot side, Triangle takes everything into your inventory until it is full. On your own items Triangle still equips. Not on merchant screens.
 - Fixed a crash on the Character screen after using the level cheat many times: the cheat now stops at level 62 (past level 63 the game ran off its level table).
 - Automatic character shadows now also turn off when short frame rate dips keep coming, not only after 5 s of low fps in a row. Thanks to u/imtru9989 for the measurements.
+- Credits screen shows the port version and the contributors.
 - Release builds no longer run the test builds' performance counters and timers on every frame. Thanks to [RobloxPro1453](https://github.com/RobloxPro1453) (#1).
 
 ## v1.0

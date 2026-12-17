@@ -2,7 +2,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-PS%20Vita-003791)
 ![Game version](https://img.shields.io/badge/Android-1.071-green)
-![Release](https://img.shields.io/badge/release-v1.0-brightgreen)
+![Release](https://img.shields.io/badge/release-v1.0.1-brightgreen)
 
 *Calradia is calling...*
 
@@ -362,7 +362,7 @@ Report problems on the [Issues](https://github.com/ShadowKingPSV/warband-vita/is
 issue form asks for the same things. Please include:
 
 - The port version, your Vita model and firmware. The version is in the `[build]` line of
-  `log.txt` (`version 01.00` means v1.0).
+  `log.txt` (`version 01.01` means v1.0.1).
 - Your plugins: the list in `ur0:tai/config.txt` (or `ux0:tai/config.txt` if your Vita uses that
   one).
 - Battle size and any changes you made to `rgl_config.txt`.
@@ -691,7 +691,7 @@ Kurulumda eksik veya hatalı bir dosya tespit edilirse aşağıdaki ekranlardan 
 
 Karşılaştığınız sorunları GitHub'daki [Issues](https://github.com/ShadowKingPSV/warband-vita/issues) bölümünden bildirebilirsiniz. Türkçe hata bildirimi de yapabilirsiniz. Bildirim formunda aşağıdaki bilgiler isteniyor:
 
-- Kullandığınız port sürümü, PS Vita modeli ve firmware sürümü. Port sürümünü `log.txt` dosyasındaki `[build]` satırından öğrenebilirsiniz (`version 01.00`, v1.0 anlamına gelir).
+- Kullandığınız port sürümü, PS Vita modeli ve firmware sürümü. Port sürümünü `log.txt` dosyasındaki `[build]` satırından öğrenebilirsiniz (`version 01.01`, v1.0.1 anlamına gelir).
 - Cihazınızda kurulu eklentiler (`ur0:tai/config.txt` veya cihazınızın kullandığı `ux0:tai/config.txt` dosyasındaki liste).
 - Savaş büyüklüğü ve `rgl_config.txt` dosyasında yaptığınız değişiklikler.
 - Sorunla karşılaşmadan önce oyunda ne yaptığınız ve sorunu tekrar oluşturmak için izlenmesi gereken adımlar.
