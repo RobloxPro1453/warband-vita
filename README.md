@@ -409,6 +409,7 @@ SDK, the libraries, vitaGL with the port's patch, the installer metadata and the
 **Contributors**
 
 - **[RobloxPro1453](https://github.com/RobloxPro1453)**: release build performance cleanup (#1).
+- **[u/imtru9989](https://www.reddit.com/user/imtru9989/)**: battle frame rate measurements with and without shadows, which led to the automatic shadow fix.
 - **DejaVu fonts**: the installer font.
 - The libraries built into the port: zlib, libogg, libvorbis, Opus, libFLAC, libsndfile, mpg123,
   LAME, vitaShaRK, OpenSL ES for PS Vita and math-neon (see `THIRD_PARTY.md`).
@@ -722,6 +723,7 @@ Kaynak kodu derlemek için Linux (veya WSL) ve VitaSDK'nın **softfp** sürümü
 **Katkıda bulunanlar**
 
 - **[RobloxPro1453](https://github.com/RobloxPro1453):** Yayın sürümünde performans temizliği (#1).
+- **[u/imtru9989](https://www.reddit.com/user/imtru9989/):** Savaşta gölgeli ve gölgesiz FPS ölçümleri. Otomatik gölge düzeltmesi bu ölçümlerle yapıldı.
 - **DejaVu fonts:** Kurulum ekranında kullanılan yazı tipi.
 - Porta dahil edilen kütüphaneler: zlib, libogg, libvorbis, Opus, libFLAC, libsndfile, mpg123, LAME, vitaShaRK, OpenSL ES for PS Vita ve math-neon (bkz. `THIRD_PARTY.md`).
 
