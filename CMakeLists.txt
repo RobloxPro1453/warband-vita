@@ -15,6 +15,8 @@ set(VITA_APP_NAME "Mount & Blade: Warband")
 set(VITA_TITLEID "MBWB00001")
 set(VITA_VPKNAME "warband")
 set(VITA_VERSION "00.01")
+set(PORT_VERSION "1.0.1")   # shown in the in-game Credits
+add_compile_definitions(PORT_VERSION="${PORT_VERSION}")
 set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
 
 # Release build: the configuration tried on the device (CMAKE_BUILD_TYPE=Debug +
@@ -24,7 +26,7 @@ set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
 #   cmake -DCMAKE_BUILD_TYPE=Debug -DPERF_BUILD=ON -DRELEASE=ON <src>
 option(RELEASE "Release build: no test hooks" OFF)
 if (RELEASE)
-  set(VITA_VERSION "01.00")
+  set(VITA_VERSION "01.01")
 endif()
 
 # Optional: used for "send" and "dump" targets
