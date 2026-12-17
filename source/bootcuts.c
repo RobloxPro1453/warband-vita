@@ -133,6 +133,8 @@ static int interesting(const char *n) {
            !strcasecmp(n, "nooomskip") || !strcasecmp(n, "nolendmission") || !strcasecmp(n, "nolatchframes") ||
            /* tapconfirm.c: touch sticks in missions back on (notouchstick) */
            !strcasecmp(n, "notouchstick") ||
+           /* fndk_controls.cpp: rear touch weapon switch (reartouch, the player's switch) */
+           !strcasecmp(n, "reartouch") ||
            /* c87.c / warband.c / memgov.c graphics memory: noc87_acct, noc87_lendwhy, noc87_glfree,
             * noc87_retry, noc87_lendprio, noc87_lendwide, noc87_tablow, noc87_extgate */
            !strncasecmp(n, "noc87_", 6);
@@ -145,7 +147,8 @@ static int interesting(const char *n) {
  *   gov_mpbss_broken  not a switch but state: written by the game itself when an mpbss canary
  *                   changed (warband.c mpb_mark_broken), keeps that spill tier off on later boots;
  *   noloadprof, nohitch, nostrigprof  measurement-only parts, off in release: their tested off path;
- *   noshadowauto  the player's "shadows never on" switch (README), one getstat at start. */
+ *   noshadowauto  the player's "shadows never on" switch (README), one getstat at start;
+ *   reartouch     the player's rear touch weapon switch (README), one getstat at start. */
 int port_flag(const char *name) {
     SceIoStat st;
     if (!strcasecmp(name, "install_repair"))
@@ -154,6 +157,8 @@ int port_flag(const char *name) {
         return sceIoGetstat(DIR_PATH "/gov_mpbss_broken", &st) >= 0;
     if (!strcasecmp(name, "noshadowauto"))
         return sceIoGetstat(DIR_PATH "/noshadowauto", &st) >= 0;
+    if (!strcasecmp(name, "reartouch"))
+        return sceIoGetstat(DIR_PATH "/reartouch", &st) >= 0;
     return !strcasecmp(name, "noloadprof") || !strcasecmp(name, "nohitch") || !strcasecmp(name, "nostrigprof");
 }
 #else

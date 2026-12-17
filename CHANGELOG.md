@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Optional L2/R2 grip support: with an empty `reartouch` file in `ux0:data/warband/`, a touch on the upper-left / upper-right of the rear panel in battle switches to the next shield / next weapon (like SELECT + L / R). Off by default.
 - Party screens (after a battle, garrison, hiring): L/R into the middle column now lands on the action button (Take, Give, Hire...) instead of Done.
 - Party screens: select a troop and press Triangle to move the whole stack at once (like Ctrl+click on PC). Party size, prisoner limits and hiring costs still apply.
 - Loot screens (after a battle, chests): with the cursor on the loot side, Triangle takes everything into your inventory until it is full. On your own items Triangle still equips. Not on merchant screens.

@@ -159,7 +159,8 @@ Good to know:
 - `rgl_config.txt`: the game's settings.
 - `log.txt` and `log_prev.txt`: the logs of the last two runs.
 - Empty switch files you can create: `log_off` (no log), `noshadowauto` (no automatic character
-  shadows) and `install_repair` (repair at every start).
+  shadows), `reartouch` (rear touch weapon switch, see below) and `install_repair` (repair at every
+  start).
 
 ### Updating and removing
 
@@ -202,6 +203,18 @@ on its LiveArea screen.
 plus tapping Talk / Use / Open prompts and tapping to continue in dialogues. In battles and in
 scenes where you walk around, touch does not move your character or turn the camera: use the
 sticks for that.
+
+### L2/R2 grip support (rear touch)
+
+For grips that add L2/R2 triggers by pressing the Vita's rear touch panel. Off by default: the rear
+panel does nothing. To turn it on, create an empty file named `reartouch` in `ux0:data/warband/`
+(in VitaShell: Triangle, New, New file) and start the game. Delete the file to turn it off again.
+
+When it is on, in battle only, a touch on the **upper-left** of the rear panel works like
+SELECT + L (next shield) and a touch on the **upper-right** like SELECT + R (next weapon). One
+touch is one switch: a finger resting on the panel does not repeat. The lower half and the far
+left and right edges of the panel are ignored, so holding the Vita normally does not switch
+anything. Outside battle (menus, the world map) the rear panel does nothing.
 
 ### Options added by the port
 
@@ -524,7 +537,7 @@ Aşağıdaki ekran görüntülerinin tamamı PS Vita 1000 modelinde alındı.
 - `Savegames/Native/`: Oyun kayıtlarınız.
 - `rgl_config.txt`: Oyun ayarları.
 - `log.txt` ve `log_prev.txt`: Oyunun son iki çalıştırılmasına ait log dosyaları.
-- İsteğe bağlı olarak oluşturabileceğiniz boş dosyalar: `log_off` (log tutmayı devre dışı bırakır), `noshadowauto` (karakter gölgelerinin otomatik açılmasını engeller) ve `install_repair` (her açılışta kurulumu onarır).
+- İsteğe bağlı olarak oluşturabileceğiniz boş dosyalar: `log_off` (log tutmayı devre dışı bırakır), `noshadowauto` (karakter gölgelerinin otomatik açılmasını engeller), `reartouch` (arka dokunmatikle silah değiştirme, aşağıya bakın) ve `install_repair` (her açılışta kurulumu onarır).
 
 ### Güncelleme ve kaldırma
 
@@ -560,6 +573,12 @@ Oyunun Seçenekler > Kontroller (Controls) ekranında PS Vita için hazırlanan 
 **Oyundan çıkmak için:** Ana menüde Çıkış (Quit) seçeneği bulunmuyor. Oyununuzu kaydettikten sonra PS tuşuna basın ve oyunu LiveArea üzerinden kapatın.
 
 **Ön dokunmatik ekran:** Seçenekler menüsünden açılıp kapatılabilir ve varsayılan olarak açıktır. Menülerde, diyaloglarda, envanterde ve dünya haritasında dokunmatiği kullanabilir, Konuş / Kullan / Aç seçeneklerine dokunarak etkileşime girebilir ve diyaloglarda ekrana dokunarak ilerleyebilirsiniz. Savaşta ve karakterinizle dolaştığınız sahnelerde dokunmatik karakteri yürütmez, kamerayı da çevirmez. Bunun için analog çubukları kullanın.
+
+### L2/R2 kılıf desteği (arka dokunmatik)
+
+Arka dokunmatik panele basarak L2/R2 tetiği ekleyen kılıflar için. Varsayılan olarak kapalı, arka panel hiçbir şey yapmaz. Açmak için `ux0:data/warband/` klasöründe `reartouch` adında boş bir dosya oluşturun (VitaShell'de: Üçgen, Yeni, Yeni dosya) ve oyunu başlatın. Kapatmak için dosyayı silmeniz yeterli.
+
+Açıkken, yalnızca savaşta, arka panelin **sol üst** kısmına dokunmak SELECT + L (sonraki kalkan), **sağ üst** kısmına dokunmak SELECT + R (sonraki silah) ile aynı işi görür. Her dokunuş bir kez değiştirir. Parmağınız panelde durursa tekrar etmez. Panelin alt yarısı ile en sol ve en sağ kenarları dikkate alınmaz, yani Vita'yı normal tutarken yanlışlıkla silah değişmez. Savaş dışında (menüler, dünya haritası) arka panel hiçbir şey yapmaz.
 
 ### Porta özel oyun ayarları
 

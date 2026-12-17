@@ -213,6 +213,14 @@ static void remote_press(void) {
             sceKernelDelayThread(600 * 1000);
             continue;
         }
+        /* "rearl" / "rearr": a new rear-panel contact, upper-left / upper-right, for 6 polls
+         * (only does something with the reartouch switch, in battle; fndk_controls.cpp pollRear). */
+        if (!strcmp(t, "rearl") || !strcmp(t, "rearr")) {
+            extern volatile int fndk_injected_rear_l, fndk_injected_rear_r;
+            if (t[4] == 'l') fndk_injected_rear_l = 6; else fndk_injected_rear_r = 6;
+            sceKernelDelayThread(600 * 1000);
+            continue;
+        }
         if (!strcmp(t, "tap")) {
             extern volatile uint32_t fndk_front_taps;
             fndk_front_taps++;
@@ -427,6 +435,10 @@ int main() {
         uintptr_t cfg = so_symbol(&so_mod, "rgl_config");
         if (cfg)
             fndk_front_touch_ptr = (volatile int *)(cfg + 0x150);
+        /* Rear touch weapon switch (fndk_controls.cpp pollRear): only with ux0:data/warband/reartouch. */
+        extern volatile int fndk_rear_touch;
+        fndk_rear_touch = port_flag("reartouch");
+        sceClibPrintf("[reartouch] %s\n", fndk_rear_touch ? "on" : "off");
         /* SELECT cheats follow rgl_config.cheat_mode (+0xC4, Options "Cheats"; cheat.c). */
         int cheat_init(uintptr_t cfg);
         cheat_init(cfg);

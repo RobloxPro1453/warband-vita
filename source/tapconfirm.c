@@ -59,6 +59,9 @@ extern volatile uint32_t fndk_map_seen_us, fndk_map_center_n; /* fndk_controls.c
  * still ends it after one frame without the check. Frames: perfgame.c pg_game_frames
  * (Render3DEnvironment). Off: nolatchframes (250 ms as before). */
 extern volatile uint32_t fndk_map_seen_frame;
+/* Rear touch weapon switch (fndk_controls.cpp pollRear): "in battle" = this hook ran in this or the
+ * previous game frame. Stamped always; the pad thread reads it only with the reartouch switch. */
+extern volatile uint32_t fndk_tac_seen_us, fndk_tac_seen_frame;
 extern const volatile uint32_t *volatile fndk_game_frame_ptr;
 extern volatile uint32_t pg_game_frames; /* perfgame.c */
 int port_flag(const char *name);         /* bootcuts.c */
@@ -207,6 +210,8 @@ static void touchrect_check(uint8_t *w) {
 static int tac_hook(uint8_t *w, float dt) {
     int s, r, *cur, *prev;
     cheat_ctx(2);
+    fndk_tac_seen_frame = pg_game_frames; /* before the time stamp the pad thread tests first */
+    fndk_tac_seen_us = sceKernelGetProcessTimeLow();
     if (use_release >= 0) {               /* frame after a tap: release edge (stops item use) */
         s = use_release;
         use_release = -1;

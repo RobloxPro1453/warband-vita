@@ -386,6 +386,68 @@ extern "C" { volatile uint32_t fndk_map_seen_frame = 0; const volatile uint32_t 
 // Remote stick input (press.req "lup", "rleft"...): 0 = not injected, else the raw 0..255 value.
 extern "C" { volatile uint8_t fndk_injected_lx = 0, fndk_injected_ly = 0, fndk_injected_rx = 0, fndk_injected_ry = 0; }
 
+// Rear touch weapon switch, for L2/R2 grips that press the rear panel (README "L2/R2 grip support").
+// fndk_rear_touch: the reartouch switch file (source/main.c, read once at start); 0 = the rear panel
+// is never read. In battle only: Tactical_window::check ran in this or the previous game frame
+// (fndk_tac_seen_*, stamped by the port's source/tapconfirm.c; no frame counter: 250 ms) and the
+// player controls the agent (rglKeys state 3). A NEW contact (an id not on the panel at the last
+// poll) whose down point is in the upper half, outside the left/right BACK_TOUCH_MARGIN, gives a
+// short L1 (upper-left) or R1 (upper-right): what SELECT + L / R sends (LB / RB: next shield / next
+// weapon). A resting finger never repeats, never holds a button and never blocks other input.
+// Test hook (press.req "rearl" / "rearr", dev builds only): a contact for that many polls.
+extern "C" { volatile int fndk_rear_touch = 0; volatile int fndk_injected_rear_l = 0, fndk_injected_rear_r = 0; }
+extern "C" { volatile uint32_t fndk_tac_seen_us = 0, fndk_tac_seen_frame = 0; }
+#define REAR_PULSE_POLLS 6 // ~100 ms, like SELECT's BACK pulse: the engine sees the edge
+
+static uint32_t pollRear(bool blocked) {
+    static int prev_n = 0, prev_id[SCE_TOUCH_MAX_REPORT];
+    static int pulse_l = 0, pulse_r = 0;
+    SceTouchData b;
+    sceTouchPeek(SCE_TOUCH_PORT_BACK, &b, 1);
+    int top = panelInfoBack.minAaY + (panelInfoBack.maxAaY - panelInfoBack.minAaY) / 4;
+    if (fndk_injected_rear_l > 0 && b.reportNum < SCE_TOUCH_MAX_REPORT) {
+        SceTouchReport &r = b.report[b.reportNum++];
+        r.id = 200; // hardware ids are 0-127
+        r.x = panelInfoBack.minAaX + (panelInfoBack.maxAaX - panelInfoBack.minAaX) / 4;
+        r.y = top;
+        fndk_injected_rear_l--;
+    }
+    if (fndk_injected_rear_r > 0 && b.reportNum < SCE_TOUCH_MAX_REPORT) {
+        SceTouchReport &r = b.report[b.reportNum++];
+        r.id = 201;
+        r.x = panelInfoBack.minAaX + (panelInfoBack.maxAaX - panelInfoBack.minAaX) * 3 / 4;
+        r.y = top;
+        fndk_injected_rear_r--;
+    }
+
+    uint32_t now = sceKernelGetProcessTimeLow();
+    const volatile uint32_t *gf = fndk_game_frame_ptr;
+    uint32_t gfn = gf ? *gf : 0;
+    bool battle = !blocked && fndk_tac_seen_us &&
+                  (gfn ? (int32_t)(gfn - fndk_tac_seen_frame) <= 1 : now - fndk_tac_seen_us < 250000) &&
+                  (!fndk_ui_state_ptr || *fndk_ui_state_ptr == 3);
+    int midX = (panelInfoBack.minAaX + panelInfoBack.maxAaX) / 2;
+    int midY = (panelInfoBack.minAaY + panelInfoBack.maxAaY) / 2;
+    for (int i = 0; i < b.reportNum; i++) {
+        int id = b.report[i].id, x = b.report[i].x, y = b.report[i].y, seen = 0;
+        for (int j = 0; j < prev_n; j++)
+            if (prev_id[j] == id) seen = 1;
+        if (seen || !battle || y >= midY || x < BACK_TOUCH_MARGIN || x >= panelInfoBack.maxAaX - BACK_TOUCH_MARGIN)
+            continue;
+        if (x < midX) pulse_l = REAR_PULSE_POLLS; else pulse_r = REAR_PULSE_POLLS;
+        sceClibPrintf("[reartouch] %s -> %s (x %d y %d)\n", x < midX ? "upper-left" : "upper-right",
+                      x < midX ? "SELECT+L (LB)" : "SELECT+R (RB)", x, y);
+    }
+    prev_n = b.reportNum;
+    for (int i = 0; i < b.reportNum; i++)
+        prev_id[i] = b.report[i].id;
+
+    uint32_t out = 0;
+    if (pulse_l > 0) { out |= SCE_CTRL_L1; pulse_l--; }
+    if (pulse_r > 0) { out |= SCE_CTRL_R1; pulse_r--; }
+    return out;
+}
+
 extern "C" { volatile uint32_t fndk_poll_n = 0, fndk_poll_blocked = 0, fndk_poll_btn = 0; }
 void pollPad() {
     SceCtrlData pad;
@@ -408,18 +470,9 @@ void pollPad() {
         uint32_t mask = 0;
         for (int i = 0; i < fndk_button_mapping_count; i++)
             mask |= fndk_button_mapping[i].sce_button;
-        // Rear fingers resting on the panel (the usual grip) must not keep input blocked. The rear
-        // panel maps to buttons only with FNDK_REAR_TOUCH (not defined in this build): without it a
-        // rear touch does nothing, so it must not hold the pad blocked after the keyboard closes.
-        int rear = 0;
-#ifdef FNDK_REAR_TOUCH
-        SceTouchData b;
-        sceTouchPeek(SCE_TOUCH_PORT_BACK, &b, 1);
-        for (int i = 0; i < b.reportNum; i++)
-            if (b.report[i].x >= BACK_TOUCH_MARGIN && b.report[i].x < panelInfoBack.maxAaX - BACK_TOUCH_MARGIN)
-                rear++;
-#endif
-        if ((pad.buttons & mask) == 0 && (f.reportNum == 0 || (fndk_front_touch_ptr && !*fndk_front_touch_ptr)) && rear == 0)
+        // Rear fingers resting on the panel (the usual grip) never keep input blocked: the rear
+        // panel only gives short pulses on a new contact (pollRear), nothing that stays held.
+        if ((pad.buttons & mask) == 0 && (f.reportNum == 0 || (fndk_front_touch_ptr && !*fndk_front_touch_ptr)))
             input_blocked = false;
     }
     if (input_blocked) {
@@ -530,29 +583,12 @@ void pollPad() {
         tap = fndk_tap_mask;
         fndk_tap_polls--;
     }
+    // Rear touch weapon switch (off unless the reartouch switch file exists: no rear polling then).
+    if (fndk_rear_touch)
+        extra |= pollRear(input_blocked);
     current_buttons = input_blocked ? 0 : (phys | extra | fndk_injected_buttons | tap);
     if (input_blocked) fndk_poll_blocked++;
     if (current_buttons) fndk_poll_btn++;
-
-#ifdef FNDK_REAR_TOUCH
-    // Optional (off by default): rear panel quadrants
-    //   upper-left -> L1, upper-right -> R1, lower-left -> L3, lower-right -> R3
-    if (!input_blocked) {
-        SceTouchData t;
-        sceTouchPeek(SCE_TOUCH_PORT_BACK, &t, 1);
-        int midY = (panelInfoBack.minAaY + panelInfoBack.maxAaY) / 2;
-        int midX = (panelInfoBack.minAaX + panelInfoBack.maxAaX) / 2;
-        for (int i = 0; i < t.reportNum; i++) {
-            int x = t.report[i].x, y = t.report[i].y;
-            if (x < BACK_TOUCH_MARGIN || x >= panelInfoBack.maxAaX - BACK_TOUCH_MARGIN)
-                continue;
-            if (y < midY)
-                current_buttons |= (x < midX) ? SCE_CTRL_L1 : SCE_CTRL_R1;
-            else
-                current_buttons |= (x < midX) ? SCE_CTRL_L3 : SCE_CTRL_R3;
-        }
-    }
-#endif
 
     pressed_buttons = current_buttons & ~old_buttons;
     released_buttons = ~current_buttons & old_buttons;
