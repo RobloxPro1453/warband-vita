@@ -28,6 +28,7 @@
 #include "portlock.h"
 #include "stallwd.h"
 #include "loadprof.h"
+#include "spill_policy.h"
 
 so_module fmod_mod;
 
@@ -353,25 +354,31 @@ typedef struct {
     SceClibMspace ms;
     uintptr_t lo, hi;
     size_t used; /* live bytes in this tier (spill_mutex) */
+    int role;    /* spill_arena (spill_policy.h) */
 } spill_pool;
 
 /* PHYCONT is cached main RAM (fast); USER_CDRAM_RW is mapped non-cached (attribute nibble 8, like
  * USER_MAIN_NC_RW), so every CPU access to it bypasses L1 and L2.
- * A 12 MB cached PHYCONT tier comes first (vitaGL never touched its 26 MB PHYCONT pool in any
- * earlier device log: phy=26623 of 26624 KB; it keeps the other 14 MB, sized at vglInit). Off with
- * ux0:data/warband/nospillphy (the earlier layout). */
+ * The 12 MB cached PHYCONT tier is split into phymajor (11 MB, requests >= SPILL_LARGE_MIN only)
+ * and phycont (1 MB, shared): small spill blocks used to scatter over the whole cached tier and
+ * left no contiguous 7-8 MB block for a big mission setup allocation when newlib was fragmented.
+ * [spill] lines and the [mem] line still report both PHYCONT arenas as one phy tier.
+ * vitaGL never touched its 26 MB PHYCONT pool in any earlier device log (phy=26623 of 26624 KB);
+ * it keeps the other 14 MB, sized at vglInit. Off with ux0:data/warband/nospillphy (the earlier
+ * layout). ux0:data/warband/spillphy = total MB (4..22). */
 static spill_pool spill_pools[] = {
 #ifndef VITA3K_BUILD
-    { "phycont", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, 12 * 1024 * 1024 },
+    { "phymajor", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, 11 * 1024 * 1024, NULL, 0, 0, 0, SPILL_ARENA_LARGE },
+    { "phycont",  SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW,  1 * 1024 * 1024, NULL, 0, 0, 0, SPILL_ARENA_SHARED },
 #endif
 #ifdef VITA3K_BUILD
     /* Vita3K (memory-patched build): its Vulkan renderer crashes on CPU heap data in CDRAM. */
-    { "user",    SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,              64 * 1024 * 1024 },
+    { "user",     SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,              64 * 1024 * 1024, NULL, 0, 0, 0, SPILL_ARENA_OTHER },
 #else
     /* 44 MB (was 60): the other 16 MB become vitaGL VRAM (it takes the rest of CDRAM) while the
      * newlib heap grows by 16 MB (main.c) and vitaGL RAM shrinks by as much: vitaGL total unchanged.
      * ux0:data/warband/spillcdram = MB (16..60). */
-    { "cdram",   SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,        44 * 1024 * 1024 },
+    { "cdram",    SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,        44 * 1024 * 1024, NULL, 0, 0, 0, SPILL_ARENA_CDRAM },
 #endif
 };
 #define SPILL_POOLS (sizeof(spill_pools) / sizeof(spill_pools[0]))
@@ -538,8 +545,11 @@ void warband_spill_init(void) {
         spill_pool *sp = &spill_pools[i];
         /* tier sizes from files (MB), checked against what vitaGL needs to keep */
         if (sp->type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW) {
-            size_t v = read_mb_file(DATA_PATH "spillphy", sp->size);
-            sp->size = v > (22u << 20) ? (22u << 20) : v < (4u << 20) ? (4u << 20) : v;
+            /* spillphy is the total of both PHYCONT arenas: phymajor gets all but the small shared arena */
+            size_t v = read_mb_file(DATA_PATH "spillphy", 12u << 20);
+            v = v > (22u << 20) ? (22u << 20) : v < (4u << 20) ? (4u << 20) : v;
+            size_t small = v >= (8u << 20) ? (1u << 20) : v / 4;
+            sp->size = (SceSize)(sp->role == SPILL_ARENA_LARGE ? v - small : small);
         } else if (sp->type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW) {
             size_t v = read_mb_file(DATA_PATH "spillcdram", sp->size);
             sp->size = v > (60u << 20) ? (60u << 20) : v < (16u << 20) ? (16u << 20) : v;
@@ -573,9 +583,15 @@ void warband_spill_init(void) {
     sceClibPrintf("[spill] policy %s, newlib floor %u MB, FMOD sample data to spill %s\n",
                   pol_c19 ? "C19 spill-first (spillfirst)" : "newlib-first + floor, step reserve release",
                   (unsigned)(nl_floor >> 20), fmod_spill_on ? "on" : "off (nofmodspill)");
+    unsigned phy_mb = 0, cd_mb = 0;
+    for (unsigned i = 0; i < SPILL_POOLS; i++) {
+        if (spill_pools[i].type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW)
+            cd_mb += (unsigned)(spill_pools[i].size >> 20);
+        else
+            phy_mb += (unsigned)(spill_pools[i].size >> 20);
+    }
     sceClibPrintf("[c24] newlib heap %u MB, spill phycont %u MB cdram %u MB, cold sites %s, emergency tier %s\n",
-                  (unsigned)(_newlib_heap_size_user >> 20), (unsigned)(spill_pools[0].size >> 20),
-                  (unsigned)(spill_pools[SPILL_POOLS - 1].size >> 20), coldsite_on ? "on" : "off (nocoldsite)",
+                  (unsigned)(_newlib_heap_size_user >> 20), phy_mb, cd_mb, coldsite_on ? "on" : "off (nocoldsite)",
                   emerg_on ? "on" : "off (noemergency)");
     extern int bc_membench; /* bootcuts.c: 1 = skip (~75 ms), noboot_membench runs it */
     if (!bc_membench)
@@ -625,7 +641,7 @@ static uint32_t mpb_used_k[MPB_N];         /* bytes handed out per record, heade
 static unsigned mpb_hint, mpb_blocks, mpb_bad_hdr, mpb_checks, mpb_fail_n;
 static volatile int mpb_stop;              /* canary changed: no new blocks */
 static uint32_t mpb_sum[MPB_PLAYERS];
-static spill_pool mpb_pool = { "mpbss", 0, 0, NULL, 0, 0, 0 }; /* lo/hi: queue span of FIRST..LAST */
+static spill_pool mpb_pool = { "mpbss", 0, 0, NULL, 0, 0, 0, SPILL_ARENA_OTHER }; /* lo/hi: queue span of FIRST..LAST */
 static char mpb_why[96];
 
 static inline uintptr_t mpb_rec(int k) {
@@ -837,7 +853,7 @@ static void *spill_alloc_lr_ex(size_t size, int may_skip, uintptr_t lr, int forc
     if (!spill_ready)
         return NULL;
     unsigned call = ++spill_calls;
-    if (may_skip && size >= spill_fail_min && call - spill_fail_at < 1024) {
+    if (spill_skip_ok(size, may_skip) && size >= spill_fail_min && call - spill_fail_at < 1024) {
         spill_skip_n++;
         return NULL;
     }
@@ -884,9 +900,12 @@ static void *spill_alloc_locked(size_t size, size_t *log_kb, int cold) {
     if (!m) {
         for (unsigned k = 0; k < SPILL_POOLS; k++) {
             unsigned i = cold ? SPILL_POOLS - 1 - k : k;
-            if (!spill_pools[i].ms || (cold == 2 && k))
-                continue; /* cold == 2 (cold sites): the last (CDRAM) tier only */
-            uint8_t *b = sceClibMspaceMalloc(spill_pools[i].ms, size + SPILL_HDR);
+            spill_pool *sp = &spill_pools[i];
+            /* cold == 2 (cold sites): CDRAM/platform tier only; phymajor only gets large requests
+             * in normal mode (see spill_policy.h) */
+            if (!sp->ms || !spill_tier_allowed(sp->role, size, cold))
+                continue;
+            uint8_t *b = sceClibMspaceMalloc(sp->ms, size + SPILL_HDR);
             if (!b)
                 continue;
             *(size_t *)b = size;
@@ -2728,10 +2747,11 @@ static volatile size_t gate_lent_bytes, gate_ext_ref_bytes;
 static const char *const lend_why_name[4] = { "cap", "total cap", "keep", "mspace" };
 
 static size_t spill_phy_free_now(void) {
+    size_t f = 0;
     for (unsigned i = 0; i < SPILL_POOLS; i++)
         if (spill_pools[i].ms && spill_pools[i].type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW)
-            return spill_pools[i].size > spill_pools[i].used ? spill_pools[i].size - spill_pools[i].used : 0;
-    return 0;
+            f += spill_pools[i].size > spill_pools[i].used ? spill_pools[i].size - spill_pools[i].used : 0;
+    return f;
 }
 static size_t lend_nfree_now(void) {
     size_t t = lend_nfree_tick;
@@ -3219,9 +3239,9 @@ void warband_mem_head(gov_head_t *h) {
             continue;
         size_t f = spill_pools[i].size > spill_pools[i].used ? spill_pools[i].size - spill_pools[i].used : 0;
         if (spill_pools[i].type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW)
-            h->phy_free = f;
+            h->phy_free += f; /* phymajor + phycont */
         else
-            h->cd_free = f;
+            h->cd_free += f;
     }
     /* multiplayer_data tier: what is left of it (small requests only) */
     h->mpb_free = mpb_state == 1 && !mpb_stop && mpb_pool.size > mpb_pool.used ? mpb_pool.size - mpb_pool.used : 0;
@@ -3275,9 +3295,9 @@ void warband_mem_scene(const char *where, const void *mission) {
     for (unsigned i = 0; i < SPILL_POOLS; i++) {
         unsigned u = (unsigned)(spill_pools[i].used >> 10), t = spill_pools[i].ms ? (unsigned)(spill_pools[i].size >> 10) : 0;
         if (spill_pools[i].type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW)
-            phy_u = u, phy_t = t;
+            phy_u += u, phy_t += t; /* phymajor + phycont */
         else
-            cd_u = u, cd_t = t;
+            cd_u += u, cd_t += t;
     }
     uint32_t card = 0, rel = 0, lzn = 0, scap = 0, smax = 0, stemps = 0, stmax = 0;
     lazymesh_mem_stats(&card, &rel, &lzn);

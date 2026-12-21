@@ -39,8 +39,9 @@ the results with known outputs. They are kept for reference and are not needed t
 the port.
 
 - Some only need your own game files or nothing at all: `saveasync_test.sh`, `c48_test.sh`,
-  `c48_enghot_test.sh`, `nativescr_test.sh`, `nativescr_plant.sh` (your `Modules/Native`),
-  `obbio_test.c`, `obb_check_place_test.c` and `inst_obbzip_test.sh` (your OBB files).
+  `c48_enghot_test.sh`, `spill_policy_test.sh`, `nativescr_test.sh`, `nativescr_plant.sh`
+  (your `Modules/Native`), `obbio_test.c`, `obb_check_place_test.c` and `inst_obbzip_test.sh`
+  (your OBB files).
   `release_hotpath_check.sh` needs no game files either: with VITASDK and the patched vitaGL
   headers it compiles the GL and perfgame wrappers for both configurations and checks that
   RELEASE drops the measurement-only code while the test build keeps it.
